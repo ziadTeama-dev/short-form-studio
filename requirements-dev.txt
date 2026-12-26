@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Dev/test only — not required to run the app or the CLI.
+pytest>=8.0.0

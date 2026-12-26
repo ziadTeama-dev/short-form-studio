@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Editorial source annotation JSONL record",
+  "type": "object",
+  "required": ["source_id", "source_hash", "source_reference", "languages", "genre", "reviewer_key", "highlights"],
+  "properties": {
+    "source_id": {"type": "string", "minLength": 1},
+    "source_hash": {"type": "string", "minLength": 1, "description": "Hash of authorized source media or source transcript; do not put the media itself in the dataset."},
+    "source_reference": {"type": "string", "description": "Non-sensitive local identifier or authorized source URL/path reference."},
+    "languages": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "genre": {"type": "string"},
+    "reviewer_key": {"type": "string", "description": "Pseudonymous stable reviewer ID; no names or personal data."},
+    "highlights": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["start", "end", "decision", "reason"],
+        "properties": {
+          "start": {"type": "number", "minimum": 0},
+          "end": {"type": "number", "exclusiveMinimum": 0},
+          "decision": {"enum": ["keep", "reject"]},
+          "independently_understandable": {"type": ["boolean", "null"]},
+          "setup_available": {"type": ["boolean", "null"]},
+          "payoff_available": {"type": ["boolean", "null"]},
+          "reason": {"type": "string"},
+          "important_events": {"type": "array", "items": {"type": "object", "properties": {"timestamp": {"type": "number"}, "description": {"type": "string"}}, "required": ["timestamp", "description"]}},
+          "caption_transcript_error_notes": {"type": "string"}
+        }
+      }
+    }
+  }
+}

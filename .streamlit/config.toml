@@ -1,0 +1,7 @@
+[server]
+# Keep in sync with MAX_UPLOAD_SIZE_MB's default in config.py. Per-file checks
+# in the pipeline also enforce the configurable application-level limit.
+maxUploadSize = 512
+
+[browser]
+gatherUsageStats = false

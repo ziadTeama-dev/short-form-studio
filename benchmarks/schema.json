@@ -1,0 +1,21 @@
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {
+      "start": {"type": "number"},
+      "end": {"type": "number"},
+      "timestamp": {"type": "number"},
+      "focus": {"type": "string"},
+      "label": {"type": "string"},
+      "preferred_crop": {
+        "type": "object",
+        "properties": {
+          "x": {"type": "number"},
+          "y": {"type": "number"},
+          "scale": {"type": "number"}
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,263 @@
+"""Tests for modules.pipeline orchestration logic.
+
+These mock every network/AI/ffmpeg-heavy call (download, transcript
+fetch, Gemini analysis, actual rendering) so what's under test is the
+*sequencing and error handling* of the pipeline itself: does it call things
+in the right order, does one failed clip not sink an otherwise-successful
+job, does progress move forward, does a too-long video get rejected before
+any expensive work happens.
+
+Requires the project's normal dependencies (pydantic, yt-dlp,
+youtube-transcript-api — see requirements.txt) to import
+``modules.pipeline`` at all, since it transitively imports
+``modules.gemini_analyzer`` / ``modules.youtube_handler``. That's expected:
+this is an orchestration test, not a network test.
+"""
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from modules.video_processor import ProcessClipResult
+
+
+def _fake_segment(idx: int, start=1.0, end=10.0):
+    return SimpleNamespace(
+        start_time=start, end_time=end, title=f"Clip {idx}",
+        virality_score=80, content_type="podcast", reframing_strategy="smooth_face",
+        caption_preset=None, caption_layout=None,
+    )
+
+
+class PipelineOrchestrationTestBase(unittest.TestCase):
+    """Common patching for modules.pipeline's external dependencies."""
+
+    def setUp(self):
+        import modules.pipeline as pipeline
+        self.pipeline = pipeline
+
+        patches = {
+            "get_video_info": MagicMock(return_value={"title": "Test Video", "duration": 120.0, "thumbnail": None, "uploader": "x", "view_count": 0}),
+            "extract_video_id": MagicMock(return_value="abc123"),
+            "get_transcript": MagicMock(return_value=[{"start": 0, "duration": 1, "text": "hi"}] * 5),
+            "download_video": MagicMock(return_value="/tmp/fake_source.mp4"),
+            "get_local_transcript": MagicMock(return_value=([{"start": 0, "duration": 1, "text": "hi", "words": []}] * 5, {"engine": "faster-whisper"})),
+            "ensure_h264_mp4": MagicMock(side_effect=lambda p: str(p)),
+            "validate_media_file": MagicMock(return_value={"duration": 120.0, "width": 1920, "height": 1080, "has_audio": True}),
+            "detect_scene_cuts": MagicMock(return_value=[]),
+            "build_shot_boundaries": MagicMock(return_value=[0.0, 120.0]),
+            "sample_frames": MagicMock(return_value=[]),
+            "analyze_transcript": MagicMock(return_value=[_fake_segment(1), _fake_segment(2)]),
+            "resolve_caption_selection": MagicMock(return_value=("viral", "highlight_phrase")),
+            "validate_rendered_clip": MagicMock(return_value={"duration": 9.0, "width": 1080, "height": 1920, "codec": "h264"}),
+            "write_sidecar_captions": MagicMock(return_value={"srt": "clip.srt", "vtt": "clip.vtt"}),
+            "extract_cover_frame": MagicMock(return_value="clip.cover.jpg"),
+            "append_clip_record": MagicMock(),
+            "create_workspace": MagicMock(return_value=Path("/tmp/fake_workspace")),
+            "remove_workspace": MagicMock(),
+            "make_output_filename": MagicMock(side_effect=lambda idx, sid, plat, job_id=None: f"clip_{idx}_{sid}_{plat}_{str(job_id or 'legacy')[:8]}.mp4"),
+        }
+        self._patchers = [patch.object(pipeline, name, mock) for name, mock in patches.items()]
+        self.mocks = {name: p.start() for name, p in zip(patches.keys(), self._patchers)}
+        self.addCleanup(lambda: [p.stop() for p in self._patchers])
+
+        # process_clip is called with return_details=True and must return a
+        # ProcessClipResult, not a MagicMock, since pipeline asserts the type.
+        def fake_process_clip(*args, **kwargs):
+            return ProcessClipResult(
+                path=str(kwargs.get("output_path", args[1] if len(args) > 1 else "out.mp4")),
+                start_time=kwargs.get("start_time", args[2] if len(args) > 2 else 1.0),
+                end_time=kwargs.get("end_time", args[3] if len(args) > 3 else 10.0),
+                duration=9.0, jump_cuts_applied=False, seconds_removed_by_pacing=0.0,
+            )
+        # process_clip's real signature is positional for output_path/start/end;
+        # patch it directly on the pipeline module namespace.
+        self.process_clip_mock = MagicMock(side_effect=self._make_process_clip_side_effect())
+        self._pc_patcher = patch.object(pipeline, "process_clip", self.process_clip_mock)
+        self._pc_patcher.start()
+        self.addCleanup(self._pc_patcher.stop)
+
+    def _make_process_clip_side_effect(self):
+        def side_effect(input_path, output_path, start_time, end_time, **kwargs):
+            return ProcessClipResult(
+                path=str(output_path), start_time=start_time, end_time=end_time,
+                duration=9.0, jump_cuts_applied=False, seconds_removed_by_pacing=0.0,
+            )
+        return side_effect
+
+
+class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
+    def test_returns_pipeline_result_with_expected_clip_count(self):
+        options = self.pipeline.PipelineOptions(concurrency=1, write_analytics=True)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        self.assertEqual(result.render_failures, [])
+        self.assertEqual(result.source_id, "abc123")
+
+    def test_progress_callback_is_called_with_increasing_percentages(self):
+        seen = []
+        options = self.pipeline.PipelineOptions(concurrency=1)
+        self.pipeline.run_youtube(
+            "https://youtube.com/watch?v=abc123", "fake-key", options,
+            on_progress=lambda pct, msg: seen.append(pct),
+        )
+        self.assertTrue(seen)
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 100)
+
+    def test_workspace_is_always_cleaned_up(self):
+        options = self.pipeline.PipelineOptions()
+        self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.mocks["remove_workspace"].assert_called_once()
+
+    def test_invalid_url_raises_before_any_download(self):
+        self.mocks["extract_video_id"].return_value = None
+        with self.assertRaises(self.pipeline.PipelineError):
+            self.pipeline.run_youtube("not a url", "fake-key", self.pipeline.PipelineOptions())
+        self.mocks["download_video"].assert_not_called()
+
+    def test_video_too_long_is_rejected_before_download(self):
+        self.mocks["get_video_info"].return_value["duration"] = 999999
+        with self.assertRaises(self.pipeline.PipelineError):
+            self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", self.pipeline.PipelineOptions())
+        self.mocks["download_video"].assert_not_called()
+
+    def test_concurrent_rendering_still_returns_all_clips(self):
+        self.mocks["analyze_transcript"].return_value = [_fake_segment(i) for i in range(1, 6)]
+        options = self.pipeline.PipelineOptions(concurrency=4, max_clips=5)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 5)
+
+    def test_overview_frame_failure_degrades_to_transcript_and_shot_context(self):
+        self.mocks["sample_frames"].side_effect = RuntimeError("synthetic frame decoder failure")
+        options = self.pipeline.PipelineOptions(concurrency=1)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        self.mocks["analyze_transcript"].assert_called_once()
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["frame_paths"], [])
+
+    def test_creator_brief_and_candidate_frame_workspace_flow_to_analyzer(self):
+        brief = {
+            "content_goal": "funny moments",
+            "language_preference": "Egyptian Arabic",
+            "topics_avoid": ["intros"],
+        }
+        options = self.pipeline.PipelineOptions(concurrency=1, creator_brief=brief)
+        self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        call = self.mocks["analyze_transcript"].call_args.kwargs
+        self.assertEqual(call["creator_brief"], brief)
+        self.assertEqual(call["video_path"], Path("/tmp/fake_source.mp4"))
+        self.assertTrue(str(call["candidate_frame_dir"]).endswith("analysis/candidate_frames"))
+
+
+class TestRenderFailureHandling(PipelineOrchestrationTestBase):
+    def test_one_failing_clip_does_not_sink_the_whole_job(self):
+        self.mocks["analyze_transcript"].return_value = [_fake_segment(1), _fake_segment(2)]
+
+        call_count = {"n": 0}
+
+        def flaky(input_path, output_path, start_time, end_time, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise RuntimeError("simulated ffmpeg failure")
+            return ProcessClipResult(
+                path=str(output_path), start_time=start_time, end_time=end_time,
+                duration=9.0, jump_cuts_applied=False, seconds_removed_by_pacing=0.0,
+            )
+
+        self.process_clip_mock.side_effect = flaky
+        options = self.pipeline.PipelineOptions(concurrency=1)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 1)
+        self.assertEqual(len(result.render_failures), 1)
+        self.assertIn("simulated ffmpeg failure", result.render_failures[0])
+
+    def test_all_clips_failing_raises_pipeline_error(self):
+        self.process_clip_mock.side_effect = RuntimeError("boom")
+        with self.assertRaises(self.pipeline.PipelineError):
+            self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", self.pipeline.PipelineOptions())
+
+    def test_sidecar_failure_does_not_fail_the_clip(self):
+        self.mocks["write_sidecar_captions"].side_effect = RuntimeError("disk full")
+        options = self.pipeline.PipelineOptions(concurrency=1)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        self.assertIsNone(result.clips[0].srt_path)
+
+
+class TestRunUpload(PipelineOrchestrationTestBase):
+    def test_happy_path(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "some_upload.mp4"
+            source.write_bytes(b"synthetic fixture bytes")
+            options = self.pipeline.PipelineOptions(concurrency=1)
+            result = self.pipeline.run_upload(source, "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        self.assertEqual(result.info["uploader"], "Local Upload")
+
+    def test_missing_file_raises(self):
+        with patch.object(Path, "exists", return_value=False):
+            with self.assertRaises(self.pipeline.PipelineError):
+                self.pipeline.run_upload("/tmp/does_not_exist.mp4", "fake-key", self.pipeline.PipelineOptions())
+
+    def test_missing_api_key_fails_before_workspace_or_download(self):
+        with self.assertRaisesRegex(self.pipeline.PipelineError, "Gemini API key is required"):
+            self.pipeline.run_upload("/tmp/does_not_exist.mp4", "  ", self.pipeline.PipelineOptions())
+        self.mocks["create_workspace"].assert_not_called()
+
+    def test_unsupported_extension_is_rejected_before_transcription(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "not_a_video.txt"
+            source.write_text("not a video")
+            with self.assertRaisesRegex(self.pipeline.PipelineError, "Unsupported video file extension"):
+                self.pipeline.run_upload(source, "fake-key", self.pipeline.PipelineOptions())
+        self.mocks["get_local_transcript"].assert_not_called()
+        self.mocks["remove_workspace"].assert_called_once()
+
+    def test_configured_upload_size_limit_is_enforced_before_copy_and_transcription(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "oversized.mp4"
+            with source.open("wb") as file:
+                file.write(b"x" * (1024 * 1024 + 1))
+            with patch.object(self.pipeline, "MAX_UPLOAD_SIZE_MB", 1):
+                with self.assertRaisesRegex(self.pipeline.PipelineError, "configured upload limit is 1 MB"):
+                    self.pipeline.run_upload(source, "fake-key", self.pipeline.PipelineOptions())
+        self.mocks["get_local_transcript"].assert_not_called()
+        self.mocks["remove_workspace"].assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+def test_render_uses_candidate_local_transcript_override_for_burned_captions_and_sidecars():
+    import modules.pipeline as pipeline
+    from modules.platforms import get_platform_profile
+
+    original = [{"start": 1.0, "duration": 0.4, "text": "wrong"}]
+    corrected = [{"start": 1.0, "duration": 0.4, "text": "correct"}]
+    segment = _fake_segment(91, start=1.0, end=10.0)
+    segment.transcript_override = corrected
+    result = ProcessClipResult(
+        path="unused.mp4", start_time=1.0, end_time=10.0, duration=9.0,
+        jump_cuts_applied=False, seconds_removed_by_pacing=0.0,
+    )
+    with patch.object(pipeline, "process_clip", return_value=result) as process_mock, \
+         patch.object(pipeline, "validate_rendered_clip", return_value={"duration": 9.0, "width": 1080, "height": 1920, "codec": "h264"}), \
+         patch.object(pipeline, "write_sidecar_captions", return_value={"srt": "captions.srt", "vtt": "captions.vtt"}) as sidecar_mock, \
+         patch.object(pipeline, "make_output_filename", return_value="transcript-override-test.mp4"):
+        clip = pipeline._render_one_clip(
+            job_id="test-job", idx=1, segment=segment,
+            actual_video_path=Path("unused-source.mp4"), transcript_for_render=original,
+            shot_boundaries=[0.0, 120.0], source_id="source",
+            options=pipeline.PipelineOptions(export_subtitles=True, export_thumbnail=False),
+            platform_profile=get_platform_profile("tiktok"),
+        )
+    assert process_mock.call_args.kwargs["transcript"] == corrected
+    sidecar_mock.assert_called_once()
+    assert sidecar_mock.call_args.args[:3] == (corrected, 1.0, 10.0)
+    assert sidecar_mock.call_args.args[3] == Path(clip.path)
+    assert original[0]["text"] == "wrong"

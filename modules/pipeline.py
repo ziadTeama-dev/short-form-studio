@@ -1,0 +1,733 @@
+"""Headless clip-generation pipeline.
+
+The v27 app baked its entire pipeline (download → transcript → shot
+detection → AI analysis → render) directly into the Streamlit script, which
+meant the only way to run it was clicking through the UI once per video —
+no batch processing, no server/cron automation, nothing scriptable. That's
+a hard ceiling on "clip any kind of content at scale."
+
+This module is the same pipeline, extracted so it can be driven headlessly:
+``cli.py`` uses it directly for batch/automated runs. It calls the exact
+same lower-level modules (``video_processor.process_clip``,
+``gemini_analyzer.analyze_transcript``, etc.) that power the Streamlit app,
+so behavior stays consistent between the UI and automation paths.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from config import (
+    ANALYSIS_FRAME_COUNT,
+    CACHE_DIR,
+    CAPTIONS_ENABLED_BY_DEFAULT,
+    DEFAULT_GEMINI_MODEL,
+    EXPORT_SUBTITLES_BY_DEFAULT,
+    EXPORT_THUMBNAIL_BY_DEFAULT,
+    LOCAL_TRANSCRIPT_LANGUAGE,
+    LOCAL_WHISPER_MODEL,
+    MAX_CLIPS_TO_GENERATE,
+    MAX_VIDEO_DURATION,
+    MAX_UPLOAD_SIZE_MB,
+    MIN_CLIP_DURATION,
+    MAX_CLIP_DURATION,
+    NORMALIZE_LOUDNESS_BY_DEFAULT,
+    OUTPUT_DIR,
+    RENDER_CONCURRENCY,
+    SHOT_DETECTION_THRESHOLD,
+    SHOT_DETECTION_TIMEOUT,
+    SHOT_MIN_DURATION,
+    TEMP_DIR,
+    TIGHTEN_PACING_BY_DEFAULT,
+    CLEAN_AUDIO_BY_DEFAULT,
+)
+from modules.analytics import append_clip_record, default_ledger_path
+from modules.captions import resolve_caption_selection
+from modules.ffmpeg_utils import ensure_h264_mp4, find_ffmpeg, validate_media_file
+from modules.gemini_analyzer import _analysis_cache_fingerprint, analyze_transcript
+from modules.local_transcript import get_local_transcript
+from modules.observability import StageTimer, log_event, new_job_id
+from modules.platforms import get_platform_profile
+from modules.quality_control import validate_rendered_clip
+from modules.shot_detector import build_shot_boundaries, detect_scene_cuts
+from modules.subtitles import write_sidecar_captions
+from modules.thumbnail import extract_cover_frame
+from modules.utils import cleanup_temp_files, make_output_filename
+from modules.video_processor import ProcessClipResult, process_clip, sample_frames
+from modules.workspace import create_workspace, remove_workspace
+
+ProgressCallback = Callable[[int, str], None]
+
+
+def _noop_progress(_pct: int, _message: str) -> None:
+    return None
+
+
+def _copy_video_and_hash(source: Path, destination: Path) -> str:
+    """Copy a validated-size input into this job's private workspace and hash it."""
+    digest = hashlib.sha1()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as src, destination.open("wb") as dst:
+        while True:
+            block = src.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+            dst.write(block)
+    return digest.hexdigest()[:12]
+
+
+@dataclass
+class PipelineOptions:
+    platform: str = "tiktok"
+    max_clips: int = 6
+    model_name: str = DEFAULT_GEMINI_MODEL
+    add_captions: bool = CAPTIONS_ENABLED_BY_DEFAULT
+    caption_preset: str = "auto"
+    caption_theme: str | None = None
+    caption_layout: str = "auto"
+    caption_language: str = "auto"
+    caption_debug: bool = False
+    reframing_override: str = "auto"
+    normalize_loudness: bool = NORMALIZE_LOUDNESS_BY_DEFAULT
+    tighten_pacing: bool = TIGHTEN_PACING_BY_DEFAULT
+    clean_audio: bool = CLEAN_AUDIO_BY_DEFAULT
+    export_subtitles: bool = EXPORT_SUBTITLES_BY_DEFAULT
+    export_thumbnail: bool = EXPORT_THUMBNAIL_BY_DEFAULT
+    concurrency: int = RENDER_CONCURRENCY
+    write_analytics: bool = True
+    # Upload-source-only:
+    local_language: str = "auto"
+    source_has_burned_captions: bool = False
+    title: str = ""
+    # Optional editorial preferences. Kept as plain JSON-compatible values so
+    # Streamlit and CLI share the same backward-compatible pipeline interface.
+    creator_brief: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ClipResult:
+    segment: Any
+    path: str
+    media_meta: dict[str, Any]
+    srt_path: str | None = None
+    vtt_path: str | None = None
+    thumbnail_path: str | None = None
+    jump_cuts_applied: bool = False
+    seconds_removed_by_pacing: float = 0.0
+
+
+@dataclass
+class PipelineResult:
+    job_id: str
+    info: dict[str, Any]
+    source_id: str
+    platform: str
+    clips: list[ClipResult] = field(default_factory=list)
+    render_failures: list[str] = field(default_factory=list)
+    shot_boundaries: list[float] = field(default_factory=list)
+
+
+@dataclass
+class PreparedJob:
+    """Analysis-complete job waiting for the user to approve clip boundaries."""
+    job_id: str
+    workspace: Path
+    actual_video_path: Path
+    transcript: list[dict[str, Any]]
+    caption_transcript: list[dict[str, Any]] | None
+    info: dict[str, Any]
+    source_id: str
+    duration: float
+    options: PipelineOptions
+    shot_boundaries: list[float]
+    segments: list[Any]
+    _consumed: bool = False
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+def _youtube_function(name: str, *args: Any, **kwargs: Any) -> Any:
+    """Load optional network/download dependencies only when YouTube is used."""
+    try:
+        from modules import youtube_handler
+    except ImportError as exc:
+        missing = getattr(exc, "name", None) or str(exc)
+        raise PipelineError(
+            f"YouTube support dependencies are unavailable ({missing}). Install declared dependencies with `pip install -r requirements.txt`."
+        ) from exc
+    return getattr(youtube_handler, name)(*args, **kwargs)
+
+
+# Keep these module-level names available so tests and alternative frontends
+# can inject/replace the downloader without importing third-party SDKs early.
+def extract_video_id(url: str) -> str | None:
+    return _youtube_function("extract_video_id", url)
+
+
+def get_video_info(url: str) -> dict[str, Any]:
+    return _youtube_function("get_video_info", url)
+
+
+def get_transcript(video_id: str) -> list[dict[str, Any]]:
+    return _youtube_function("get_transcript", video_id)
+
+
+def download_video(url: str, output_path: str | Path) -> str:
+    return _youtube_function("download_video", url, output_path)
+
+
+def _resolve_caption_inputs(options: PipelineOptions) -> tuple[str | None, str | None]:
+    theme = options.caption_theme
+    layout = None if options.caption_layout in (None, "auto") else options.caption_layout
+    return theme, layout
+
+
+def _render_one_clip(
+    *,
+    job_id: str,
+    idx: int,
+    segment: Any,
+    actual_video_path: Path,
+    transcript_for_render: list[dict[str, Any]] | None,
+    shot_boundaries: list[float],
+    source_id: str,
+    options: PipelineOptions,
+    platform_profile,
+) -> ClipResult:
+    timer = StageTimer(job_id, f"render_clip_{idx}")
+    filename = make_output_filename(idx, source_id, options.platform, job_id=job_id)
+    output_path = OUTPUT_DIR / filename
+    theme, layout = _resolve_caption_inputs(options)
+    resolved_preset, resolved_layout = resolve_caption_selection(
+        options.caption_preset,
+        layout,
+        ai_preset=getattr(segment, "caption_preset", None),
+        ai_layout=getattr(segment, "caption_layout", None),
+    )
+    add_captions = options.add_captions and not options.source_has_burned_captions
+    # Transcript edits are per approved candidate. The original job transcript
+    # stays immutable and remains the default for every other candidate.
+    clip_transcript = getattr(segment, "transcript_override", None) or transcript_for_render
+
+    result = process_clip(
+        actual_video_path,
+        output_path,
+        segment.start_time,
+        segment.end_time,
+        transcript=clip_transcript,
+        add_captions=add_captions,
+        caption_style=resolved_preset,
+        caption_preset=resolved_preset,
+        caption_theme=theme,
+        caption_layout=resolved_layout,
+        caption_language=options.caption_language,
+        caption_debug=options.caption_debug,
+        platform=options.platform,
+        reframing_strategy=(
+            options.reframing_override if options.reframing_override != "auto"
+            else getattr(segment, "reframing_strategy", "smooth_face")
+        ),
+        shot_boundaries=shot_boundaries,
+        content_type=getattr(segment, "content_type", None),
+        normalize_loudness=options.normalize_loudness,
+        tighten_pacing=options.tighten_pacing,
+        clean_audio=options.clean_audio,
+        return_details=True,
+    )
+    assert isinstance(result, ProcessClipResult)
+
+    media_meta = validate_rendered_clip(
+        output_path,
+        min_duration=8.0,
+        max_duration=90.0,
+        expected_width=platform_profile.width,
+        expected_height=platform_profile.height,
+        require_audio=True,
+    )
+
+    clip = ClipResult(
+        segment=segment,
+        path=str(output_path),
+        media_meta=media_meta,
+        jump_cuts_applied=result.jump_cuts_applied,
+        seconds_removed_by_pacing=result.seconds_removed_by_pacing,
+    )
+
+    # Bonus artifacts are best-effort: a failure here should never fail an
+    # otherwise-successful render.
+    if options.export_subtitles:
+        try:
+            written = write_sidecar_captions(
+                clip_transcript, result.start_time, result.end_time, output_path,
+            )
+            clip.srt_path = written.get("srt")
+            clip.vtt_path = written.get("vtt")
+        except Exception as exc:
+            log_event("sidecar_captions_failed", job_id=job_id, clip_index=idx, error=str(exc))
+
+    if options.export_thumbnail:
+        try:
+            thumb_path = output_path.with_suffix(".cover.jpg")
+            clip.thumbnail_path = extract_cover_frame(
+                actual_video_path, result.start_time, result.end_time, thumb_path,
+            )
+        except Exception as exc:
+            log_event("thumbnail_failed", job_id=job_id, clip_index=idx, error=str(exc))
+
+    if options.write_analytics:
+        try:
+            brief_fingerprint = hashlib.sha256(
+                json.dumps(options.creator_brief or {}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+            qc = media_meta.get("qc", {}) if isinstance(media_meta.get("qc", {}), dict) else {}
+            append_clip_record(default_ledger_path(OUTPUT_DIR), {
+                "job_id": job_id,
+                "source_id": source_id,
+                "clip_id": Path(clip.path).stem,
+                "output_filename": Path(clip.path).name,
+                "source_start_seconds": float(segment.start_time),
+                "source_end_seconds": float(segment.end_time),
+                "platform": options.platform,
+                "model_name": options.model_name,
+                "analysis_prompt_fingerprint": _analysis_cache_fingerprint(),
+                "creator_brief_fingerprint": brief_fingerprint,
+                "language_preference": (options.creator_brief or {}).get("language_preference", "auto"),
+                "virality_score": getattr(segment, "virality_score", None),
+                "hook_score": getattr(segment, "hook_score", None),
+                "story_completeness_score": getattr(segment, "story_completeness_score", None),
+                "story_complete_estimate": getattr(segment, "story_complete", None),
+                "hook_type": getattr(segment, "hook_type", "unknown"),
+                "editorial_reason": getattr(segment, "reason", None),
+                "topics": getattr(segment, "topics", []),
+                "content_type": getattr(segment, "content_type", None),
+                "reframing_strategy": getattr(segment, "reframing_strategy", None),
+                "caption_preset": resolved_preset,
+                "duration": media_meta.get("duration"),
+                "jump_cuts_applied": clip.jump_cuts_applied,
+                "seconds_removed_by_pacing": clip.seconds_removed_by_pacing,
+                "title": getattr(segment, "title", None),
+                "qc_status": qc.get("status", "unavailable"),
+                "qc_warnings": qc.get("warnings", []),
+            })
+        except Exception as exc:
+            log_event("analytics_write_failed", job_id=job_id, clip_index=idx, error=str(exc))
+
+    timer.finish(success=True, clip_duration_s=media_meta["duration"], codec=media_meta["codec"])
+    return clip
+
+
+def _render_all(
+    *,
+    job_id: str,
+    segments: list[Any],
+    actual_video_path: Path,
+    transcript_for_render: list[dict[str, Any]] | None,
+    shot_boundaries: list[float],
+    source_id: str,
+    options: PipelineOptions,
+    on_progress: ProgressCallback,
+) -> tuple[list[ClipResult], list[str]]:
+    platform_profile = get_platform_profile(options.platform)
+    clips: list[ClipResult] = []
+    failures: list[str] = []
+    total = max(1, len(segments))
+    done = 0
+
+    def render(idx_segment: tuple[int, Any]) -> tuple[int, ClipResult | None, str | None]:
+        idx, segment = idx_segment
+        output_path = OUTPUT_DIR / make_output_filename(idx, source_id, options.platform, job_id=job_id)
+        try:
+            clip = _render_one_clip(
+                job_id=job_id, idx=idx, segment=segment, actual_video_path=actual_video_path,
+                transcript_for_render=transcript_for_render, shot_boundaries=shot_boundaries,
+                source_id=source_id, options=options, platform_profile=platform_profile,
+            )
+            return idx, clip, None
+        except Exception as exc:
+            output_path.unlink(missing_ok=True)
+            log_event("clip_rejected", job_id=job_id, clip_index=idx, error=str(exc))
+            return idx, None, f"Clip #{idx}: {exc}"
+
+    indexed = list(enumerate(segments, start=1))
+    workers = max(1, min(options.concurrency, len(indexed)))
+    if workers <= 1:
+        for pair in indexed:
+            idx, clip, failure = render(pair)
+            if clip:
+                clips.append(clip)
+            if failure:
+                failures.append(failure)
+            done += 1
+            on_progress(68 + int(done / total * 32), f"Rendered {done}/{total}")
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(render, pair): pair[0] for pair in indexed}
+            for future in as_completed(futures):
+                idx, clip, failure = future.result()
+                if clip:
+                    clips.append(clip)
+                if failure:
+                    failures.append(failure)
+                done += 1
+                on_progress(68 + int(done / total * 32), f"Rendered {done}/{total}")
+        clips.sort(key=lambda c: c.path)  # deterministic order regardless of completion order
+
+    return clips, failures
+
+
+def _analyze_candidates(
+    *,
+    workspace: Path,
+    actual_video_path: Path,
+    transcript: list[dict[str, Any]],
+    info: dict[str, Any],
+    source_id: str,
+    duration: float,
+    api_key: str,
+    options: PipelineOptions,
+    on_progress: ProgressCallback,
+) -> tuple[list[Any], list[float]]:
+    """Shared analysis stage used by Streamlit review and the headless CLI."""
+    platform_profile = get_platform_profile(options.platform)
+    on_progress(45, "Detecting scene / shot boundaries…")
+    cuts = detect_scene_cuts(
+        actual_video_path,
+        threshold=SHOT_DETECTION_THRESHOLD,
+        min_shot_duration=SHOT_MIN_DURATION,
+        timeout=SHOT_DETECTION_TIMEOUT,
+    )
+    shot_boundaries = build_shot_boundaries(cuts, duration)
+    on_progress(48, f"Detected {max(1, len(shot_boundaries) - 1)} shots")
+
+    frames_dir = workspace / "analysis" / "frames"
+    try:
+        frame_paths = sample_frames(actual_video_path, frames_dir, ANALYSIS_FRAME_COUNT)
+        on_progress(52, f"Sampled {len(frame_paths)} global overview frames")
+    except Exception as exc:
+        # Global frames improve coarse context but are optional. Transcript-led
+        # selection should still work if a codec/FFmpeg frame extraction fails.
+        frame_paths = []
+        log_event("analysis_overview_frames_unavailable", error=str(exc)[:500])
+        on_progress(52, "Overview frames unavailable; continuing with transcript and shot evidence…")
+
+    def analysis_progress(message: str, fraction: float) -> None:
+        on_progress(52 + int(max(0.0, min(1.0, fraction)) * 16), message)
+
+    segments = analyze_transcript(
+        transcript_data=transcript,
+        video_title=info["title"],
+        video_duration=duration,
+        api_key=api_key,
+        model_name=options.model_name,
+        platform=options.platform,
+        frame_paths=frame_paths,
+        cache_dir=CACHE_DIR,
+        video_id=source_id,
+        progress_callback=analysis_progress,
+        shot_boundaries=shot_boundaries,
+        creator_brief=options.creator_brief,
+        video_path=actual_video_path,
+        candidate_frame_dir=workspace / "analysis" / "candidate_frames",
+    )
+    segments = list(segments[: options.max_clips])
+    if not segments:
+        raise PipelineError(f"No candidate clips were produced for {platform_profile.label}.")
+    on_progress(68, f"Prepared {len(segments)} candidate moments for review")
+    return segments, shot_boundaries
+
+
+def prepare_youtube(
+    url: str,
+    api_key: str,
+    options: PipelineOptions | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> PreparedJob:
+    """Download/transcribe/analyze a YouTube video without rendering clips yet."""
+    options = options or PipelineOptions()
+    if not str(api_key or "").strip():
+        raise PipelineError("Gemini API key is required. Enter it in the Streamlit sidebar or set GEMINI_API_KEY.")
+    if not str(options.model_name or "").strip():
+        raise PipelineError("Gemini model name is not configured. Select a model or set GEMINI_MODEL.")
+    on_progress = on_progress or _noop_progress
+    job_id = new_job_id()
+    workspace = create_workspace(TEMP_DIR)
+    success = False
+    log_event("job_started", job_id=job_id, source_mode="youtube", platform=options.platform, model=options.model_name)
+    try:
+        video_id = extract_video_id(url)
+        if not video_id:
+            raise PipelineError("Invalid YouTube URL.")
+        on_progress(5, "Fetching YouTube metadata…")
+        info = get_video_info(url)
+        duration = float(info.get("duration", 0))
+        if duration <= 0:
+            raise PipelineError("Could not determine the video duration.")
+        if duration > MAX_VIDEO_DURATION:
+            raise PipelineError(f"Video is too long ({duration:.0f}s). Maximum is {MAX_VIDEO_DURATION:.0f}s.")
+        on_progress(10, "YouTube metadata ready")
+
+        on_progress(15, "Extracting YouTube transcript…")
+        transcript: list[dict[str, Any]] = []
+        transcript_error = None
+        try:
+            transcript = get_transcript(video_id) or []
+        except Exception as exc:
+            transcript_error = exc
+        has_youtube_transcript = len(transcript) >= 3
+        on_progress(22, "YouTube transcript ready" if has_youtube_transcript else "No usable YouTube transcript")
+
+        video_path = workspace / "source" / f"source_{video_id}.mp4"
+        on_progress(28, "Downloading and normalizing source video…")
+        actual_video_path = Path(download_video(url, video_path))
+        source_id = video_id
+        on_progress(38, "Video downloaded and validated")
+
+        on_progress(40, "Generating local word-level transcript from the actual audio…")
+        caption_transcript = None
+        local_transcript: list[dict[str, Any]] = []
+        local_meta: dict[str, Any] = {}
+        local_error = None
+        try:
+            local_transcript, local_meta = get_local_transcript(
+                actual_video_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
+                language=LOCAL_TRANSCRIPT_LANGUAGE,
+            )
+        except Exception as exc:
+            local_error = exc
+        if len(local_transcript) >= 3:
+            transcript = local_transcript
+            caption_transcript = local_transcript
+            on_progress(43, f"Word-level transcript ready ({local_meta.get('engine', 'local ASR')})")
+        elif has_youtube_transcript:
+            caption_transcript = transcript
+            on_progress(43, "Using YouTube transcript as fallback for captions (estimated word timing)")
+        else:
+            detail = f" Details: {local_error}" if local_error else ""
+            raise PipelineError(
+                "No usable transcript is available for this video. Neither YouTube captions "
+                "nor local speech recognition produced enough text." + detail
+            )
+
+        # Never attach a secret to metadata returned to the UI or saved in state.
+        info = dict(info)
+        segments, shot_boundaries = _analyze_candidates(
+            workspace=workspace, actual_video_path=actual_video_path,
+            transcript=transcript, info=info, source_id=source_id, duration=duration,
+            api_key=api_key, options=options, on_progress=on_progress,
+        )
+        prepared = PreparedJob(
+            job_id=job_id, workspace=workspace, actual_video_path=actual_video_path,
+            transcript=transcript, caption_transcript=caption_transcript, info=info,
+            source_id=source_id, duration=duration, options=options,
+            shot_boundaries=shot_boundaries, segments=segments,
+        )
+        success = True
+        return prepared
+    except Exception as exc:
+        log_event("job_failed", job_id=job_id, error=str(exc))
+        raise
+    finally:
+        if not success:
+            remove_workspace(workspace)
+
+
+def prepare_upload(
+    file_path: str | Path,
+    api_key: str,
+    options: PipelineOptions | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> PreparedJob:
+    """Validate/transcribe/analyze a local video without rendering clips yet."""
+    options = options or PipelineOptions()
+    if not str(api_key or "").strip():
+        raise PipelineError("Gemini API key is required. Enter it in the Streamlit sidebar or set GEMINI_API_KEY.")
+    if not str(options.model_name or "").strip():
+        raise PipelineError("Gemini model name is not configured. Select a model or set GEMINI_MODEL.")
+    on_progress = on_progress or _noop_progress
+    job_id = new_job_id()
+    workspace = create_workspace(TEMP_DIR)
+    success = False
+    log_event("job_started", job_id=job_id, source_mode="upload", platform=options.platform, model=options.model_name)
+    try:
+        src = Path(file_path)
+        if not src.exists() or not src.is_file():
+            raise PipelineError(f"File not found: {src}")
+        allowed_suffixes = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+        suffix = src.suffix.lower()
+        if suffix not in allowed_suffixes:
+            raise PipelineError(f"Unsupported video file extension: {suffix or '(none)'}. Allowed: {', '.join(sorted(allowed_suffixes))}.")
+        size_bytes = src.stat().st_size
+        size_limit = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        if size_bytes <= 0:
+            raise PipelineError("The uploaded video file is empty.")
+        if size_bytes > size_limit:
+            raise PipelineError(
+                f"Video is {size_bytes / (1024 * 1024):.1f} MB; configured upload limit is {MAX_UPLOAD_SIZE_MB} MB."
+            )
+
+        raw_path = workspace / "source" / f"upload_{job_id}{suffix}"
+        source_id = _copy_video_and_hash(src, raw_path)
+        on_progress(5, "Validating uploaded video…")
+        meta = validate_media_file(raw_path, require_audio=True)
+        duration = float(meta["duration"])
+        if duration <= 0:
+            raise PipelineError("Could not determine the uploaded video's duration.")
+        if duration > MAX_VIDEO_DURATION:
+            raise PipelineError(f"Video is too long ({duration:.0f}s). Maximum is {MAX_VIDEO_DURATION:.0f}s.")
+
+        on_progress(12, "Checking for embedded subtitles / transcribing…")
+        transcript, transcript_meta = get_local_transcript(
+            raw_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
+            language=options.local_language or LOCAL_TRANSCRIPT_LANGUAGE,
+        )
+        on_progress(20, "Normalizing uploaded video to H.264/AAC…")
+        actual_video_path = Path(ensure_h264_mp4(raw_path))
+        title = options.title.strip() or src.stem
+        info: dict[str, Any] = {
+            "id": source_id, "title": title, "thumbnail": None, "duration": duration,
+            "uploader": "Local Upload", "view_count": 0, "description": "", "url": None,
+        }
+        if len(transcript) < 3:
+            raise PipelineError("Transcript is too short to analyze reliably.")
+        on_progress(30, f"Transcript ready ({transcript_meta.get('engine', 'local transcription')})")
+        segments, shot_boundaries = _analyze_candidates(
+            workspace=workspace, actual_video_path=actual_video_path,
+            transcript=transcript, info=info, source_id=source_id, duration=duration,
+            api_key=api_key, options=options, on_progress=on_progress,
+        )
+        prepared = PreparedJob(
+            job_id=job_id, workspace=workspace, actual_video_path=actual_video_path,
+            transcript=transcript, caption_transcript=transcript, info=info,
+            source_id=source_id, duration=duration, options=options,
+            shot_boundaries=shot_boundaries, segments=segments,
+        )
+        success = True
+        return prepared
+    except Exception as exc:
+        log_event("job_failed", job_id=job_id, error=str(exc))
+        raise
+    finally:
+        if not success:
+            remove_workspace(workspace)
+
+
+def _replace_segment_boundaries(segment: Any, start: float, end: float) -> Any:
+    """Return a segment with edited boundaries without mutating the AI result."""
+    if hasattr(segment, "model_copy"):
+        return segment.model_copy(update={"start_time": float(start), "end_time": float(end)})
+    import copy
+    updated = copy.copy(segment)
+    setattr(updated, "start_time", float(start))
+    setattr(updated, "end_time", float(end))
+    return updated
+
+
+def render_prepared(
+    prepared: PreparedJob,
+    selected_segments: list[Any] | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> PipelineResult:
+    """Render user-approved candidates and clean only this job's workspace."""
+    if prepared._consumed:
+        raise PipelineError("This prepared job was already rendered or cleaned up. Analyze the source again to create a new draft.")
+    prepared._consumed = True
+    on_progress = on_progress or _noop_progress
+    options = prepared.options
+    source_segments = list(prepared.segments if selected_segments is None else selected_segments)
+    if not source_segments:
+        prepared._consumed = False
+        raise PipelineError("Select at least one candidate clip before rendering.")
+    checked_segments: list[Any] = []
+    for index, segment in enumerate(source_segments, start=1):
+        start = float(getattr(segment, "start_time", -1))
+        end = float(getattr(segment, "end_time", -1))
+        if start < 0 or end > prepared.duration or end <= start:
+            prepared._consumed = False
+            raise PipelineError(f"Candidate #{index} has invalid boundaries ({start:.2f}–{end:.2f}s).")
+        if end - start < MIN_CLIP_DURATION or end - start > MAX_CLIP_DURATION:
+            prepared._consumed = False
+            raise PipelineError(
+                f"Candidate #{index} must be between {MIN_CLIP_DURATION:g} and {MAX_CLIP_DURATION:g} seconds."
+            )
+        checked_segments.append(_replace_segment_boundaries(segment, start, end))
+    try:
+        transcript_for_render = prepared.caption_transcript or prepared.transcript
+        clips, failures = _render_all(
+            job_id=prepared.job_id, segments=checked_segments,
+            actual_video_path=prepared.actual_video_path,
+            transcript_for_render=transcript_for_render,
+            shot_boundaries=prepared.shot_boundaries, source_id=prepared.source_id,
+            options=options, on_progress=on_progress,
+        )
+        if not clips:
+            raise PipelineError(
+                "All selected clips failed final rendering/quality control.\n" + "\n".join(failures)
+            )
+        on_progress(100, "Done")
+        log_event("job_finished", job_id=prepared.job_id, clips=len(clips), rejected=len(failures))
+        return PipelineResult(
+            job_id=prepared.job_id, info=prepared.info, source_id=prepared.source_id,
+            platform=options.platform, clips=clips, render_failures=failures,
+            shot_boundaries=prepared.shot_boundaries,
+        )
+    finally:
+        remove_workspace(prepared.workspace)
+
+
+def create_candidate_preview(prepared: PreparedJob, index: int, segment: Any) -> str:
+    """Create a low-resolution source-timeline preview for candidate review."""
+    if prepared._consumed or not prepared.workspace.exists():
+        raise PipelineError("Candidate preview is no longer available; analyze the source again.")
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise PipelineError("FFmpeg was not found. Install FFmpeg and ensure it is on PATH.")
+    start = float(segment.start_time)
+    end = float(segment.end_time)
+    if start < 0 or end > prepared.duration or end - start < 0.2:
+        raise PipelineError("Candidate preview boundaries are invalid.")
+    preview_dir = prepared.workspace / "candidates" / "previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    target = preview_dir / f"candidate_{index:02d}_{int(start * 1000)}_{int(end * 1000)}.mp4"
+    if target.exists() and target.stat().st_size > 0:
+        return str(target)
+    command = [
+        ffmpeg, "-y", "-hide_banner", "-v", "error", "-ss", f"{start:.3f}",
+        "-i", str(prepared.actual_video_path), "-t", f"{end - start:.3f}",
+        "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(target),
+    ]
+    result = run_command(command, timeout=300)
+    if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+        target.unlink(missing_ok=True)
+        detail = (result.stderr or result.stdout or "unknown FFmpeg error").strip()
+        raise PipelineError(f"Could not create candidate preview: {detail[-800:]}")
+    return str(target)
+
+
+def run_youtube(
+    url: str,
+    api_key: str,
+    options: PipelineOptions | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> PipelineResult:
+    prepared = prepare_youtube(url, api_key, options, on_progress)
+    return render_prepared(prepared, on_progress=on_progress)
+
+
+def run_upload(
+    file_path: str | Path,
+    api_key: str,
+    options: PipelineOptions | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> PipelineResult:
+    prepared = prepare_upload(file_path, api_key, options, on_progress)
+    return render_prepared(prepared, on_progress=on_progress)
+
