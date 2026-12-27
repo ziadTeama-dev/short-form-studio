@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-27 — Speaker Intelligence (optional local diarization + visual association)
+- Added optional local speaker diarization through pyannote Community-1, with a source-versioned cache containing anonymous timestamped speaker labels only. Audio is decoded to a temporary mono 16 kHz WAV, processed locally, then removed.
+- Added conservative per-shot association between diarization turns and existing tracked faces using synchronized lower-face motion. High-confidence speaker scores now influence the existing HysteresisSelector and predictive camera without replacing composition or render validation.
+- Threaded speaker turns through Streamlit, CLI, shared pipeline and FFmpeg rendering. Turns are remapped through non-destructive timeline montages when users make manual multi-segment edits.
+- Added opt-in dependency instructions, Hugging Face token setup, CPU-first defaults, ambiguity handling, fail-soft fallback, and pure tests for turn normalization, overlap, face mapping, off-screen/ambiguous speakers, timeline mapping, and hysteresis.
+- Limits: this is conservative mouth-motion correlation, not a learned active-speaker network. No real creator-video, Egyptian Arabic, or retention benchmark is claimed. Optional dependency/model access and live media tests are still required locally.
+
 ## 2026-10-22 — Phase 7 synchronized timeline playback preview
 - Added an on-demand, low-resolution MP4 preview for the selected timeline ranges and output ordering, reusing the existing FFmpeg candidate-preview/montage path and the shared prepared-job workspace.
 - Registered local preview files with Streamlit's media manager and passed the generated URL into the repository-local component; the video is not embedded as a base64 payload. A missing runtime or unavailable media manager degrades gracefully.
