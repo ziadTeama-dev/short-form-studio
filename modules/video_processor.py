@@ -1251,6 +1251,9 @@ def _apply_speaker_evidence_to_shot(
         try:
             frame = np.array(Image.open(frame_path).convert("RGB"))
         except Exception:
+            # Keep the shadow tracker's ID lifecycle in sync with plan_shot,
+            # which still receives these detections even if the JPEG is unreadable.
+            tracker.update(detections)
             frame_track_ids.append({})
             continue
 
@@ -1439,19 +1442,28 @@ def plan_framing_per_shot(
             (t, dets, frame_path) for t, dets, frame_path in detections_by_time
             if shot_start <= t < shot_end or (index == len(windows) - 1 and t >= shot_start)
         ]
+        used_nearest_frame = False
         if not shot_records:
             # A shot too short to catch a sampled frame still needs a decision;
-            # fall back to the nearest available frame rather than skipping it.
+            # preserve the original zero-relative-time fallback. A neighbouring
+            # shot's face must never be associated with this shot's speaker turn.
             nearest = min(
                 detections_by_time,
                 key=lambda item: abs(item[0] - (shot_start + shot_end) / 2.0),
                 default=None,
             )
             shot_records = [(nearest[0], nearest[1], nearest[2])] if nearest else []
-        if speaker_turns and shot_records:
+            used_nearest_frame = bool(nearest)
+        if speaker_turns and shot_records and not used_nearest_frame:
             shot_frames, speaker_alignment = _apply_speaker_evidence_to_shot(
                 shot_records, list(speaker_turns), index,
             )
+        elif used_nearest_frame:
+            shot_frames = [(0.0, shot_records[0][1])]
+            speaker_alignment = {
+                "assignments": 0,
+                "reason": "No frame sampled inside this shot; used adjacent-shot visual fallback.",
+            }
         else:
             shot_frames = [(t - shot_start, dets) for t, dets, _path in shot_records]
             speaker_alignment = {"assignments": 0, "reason": "Speaker Intelligence disabled"}
