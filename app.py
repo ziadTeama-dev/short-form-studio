@@ -248,6 +248,14 @@ with st.sidebar:
             "Use local audio-event signals for discovery", value=True,
             help="Adds a cached, CPU-first pass for timestamped energy spikes, energy drops, and sustained near-silence. These are acoustic heuristics only—not automatic laughter, cheering, or emotion detection. Turn off to skip the extra audio pass.",
         )
+        speaker_intelligence_enabled = st.checkbox(
+            "Local Speaker Intelligence (experimental)", value=False,
+            help="Runs optional local pyannote diarization once per source and uses synchronized mouth motion to guide AUTO reframing. Requires the optional dependency set and a Hugging Face token for Community-1.",
+        )
+        if speaker_intelligence_enabled:
+            if not (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_HUB_TOKEN")):
+                st.warning("Speaker Intelligence is enabled, but HF_TOKEN is missing. Rendering will continue with the existing framing fallback.")
+            st.caption("Audio inference runs locally. Accept the gated model terms and install requirements-speaker-intelligence.txt before use.")
         visual_motion_analysis_enabled = st.checkbox(
             "Analyze sparse visual motion (experimental)", value=False,
             help="Decodes sparse 1 FPS grayscale frames at 160×90 and measures optical-flow changes. This is only a motion-intensity heuristic, not action/reaction understanding, and adds CPU time. Off by default.",
@@ -469,6 +477,7 @@ if run:
         audio_event_analysis_enabled=audio_event_analysis_enabled,
         visual_motion_analysis_enabled=visual_motion_analysis_enabled,
         agentic_video_enabled=agentic_video_enabled,
+        speaker_intelligence_enabled=speaker_intelligence_enabled,
         export_subtitles=export_subtitles,
         export_thumbnail=export_thumbnail,
         local_language=local_language,
@@ -1159,6 +1168,20 @@ if draft is not None and not draft._consumed:
             st.session_state.shot_boundaries = rendered.shot_boundaries
             st.session_state.pop("prepared_job", None)
             st.success(f"Rendered {len(rendered.clips)} clip(s); {len(rendered.render_failures)} candidate(s) did not produce an export.")
+            speaker_report = rendered.speaker_intelligence or {}
+            if speaker_report.get("enabled") and speaker_report.get("status") == "ready":
+                st.success(
+                    f"Speaker Intelligence: {speaker_report.get('speaker_count', 0)} speakers, "
+                    f"{speaker_report.get('turn_count', 0)} turns · "
+                    f"{'cache hit' if speaker_report.get('cache_hit') else 'locally analyzed'}."
+                )
+            elif speaker_report.get("enabled") and speaker_report.get("status") == "fallback":
+                st.warning(
+                    "Speaker Intelligence could not be applied; existing framing was kept. "
+                    + str(speaker_report.get("reason", "No additional details were reported."))
+                )
+            elif speaker_report.get("enabled") and speaker_report.get("status") == "skipped":
+                st.info(str(speaker_report.get("reason", "Speaker-guided framing was skipped.")))
             if rendered.render_failures:
                 st.error("Render / hard-quality failures (these candidates were not exported):\n" + "\n".join(rendered.render_failures))
         except Exception as render_exc:
