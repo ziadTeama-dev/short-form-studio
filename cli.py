@@ -118,7 +118,7 @@ def _process_one(source: str, api_key: str, options: PipelineOptions, quiet: boo
             "clip_count": len(result.clips),
             "clip_paths": [c.path for c in result.clips],
             "render_failures": result.render_failures,
-            "speaker_intelligence": result.speaker_intelligence,
+            "speaker_intelligence": getattr(result, "speaker_intelligence", {}),
             "elapsed_s": round(time.time() - started, 1),
         }
     except (PipelineError, Exception) as exc:  # noqa: BLE001 - CLI boundary, must never crash the batch
