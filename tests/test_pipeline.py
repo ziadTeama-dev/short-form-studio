@@ -393,8 +393,10 @@ def test_scene_cut_results_are_reused_across_retries(tmp_path):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"same-source-bytes")
     cache_root = tmp_path / "cache"
-    with patch.object(pipeline, "CACHE_DIR", cache_root), \\
-         patch.object(pipeline, "detect_scene_cuts", return_value=[12.5, 27.0]) as detector:
+    with (
+        patch.object(pipeline, "CACHE_DIR", cache_root),
+        patch.object(pipeline, "detect_scene_cuts", return_value=[12.5, 27.0]) as detector,
+    ):
         first = pipeline._cached_scene_cuts(source, "stable-source-id", 60.0)
         second = pipeline._cached_scene_cuts(source, "stable-source-id", 60.0)
 
