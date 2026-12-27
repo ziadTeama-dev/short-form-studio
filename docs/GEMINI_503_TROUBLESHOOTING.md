@@ -69,14 +69,22 @@ GEMINI_MODEL=gemini-3.8-flash
 GEMINI_FALLBACK_MODELS=gemini-helium,gemini-3.5-flash-lite
 GEMINI_EXTRA_FALLBACK_MODELS=
 GEMINI_FAILOVER_BASE_SECONDS=2.0
+GEMINI_TIMEOUT=120
+GEMINI_RANK_TIMEOUT=900
+GEMINI_HTTP_RETRY_ATTEMPTS=5
 GEMINI_BACKGROUND_START_RETRIES=2
 GEMINI_BACKGROUND_POLL_RETRIES=2
 AI_RANK_RETRIES=2
 AI_CRITIC_RETRIES=2
 ```
 
-The ordered lists are comma-separated. Keep credentials out of logs and source
-control. Restart Streamlit after editing `.env`.
+The ordered lists are comma-separated. `GEMINI_RANK_TIMEOUT` is the client-side
+deadline in seconds for ranking requests (default 900). `GEMINI_HTTP_RETRY_ATTEMPTS`
+controls bounded SDK retries for synchronous requests. While background
+interactions are enabled, SDK retries for job-creation POSTs are kept to one
+attempt to avoid silently creating duplicate jobs; the app handles confirmed
+HTTP retries and resumes polling using the saved interaction ID. Restart
+Streamlit after editing `.env`.
 
 ## Important limits
 
