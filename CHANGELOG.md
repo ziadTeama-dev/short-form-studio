@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 — Multi-model Gemini failover and background-job resume
+- Added ordered Gemini model routing with default fallbacks `gemini-helium` and `gemini-3.5-flash-lite`, plus an optional extra fallback list for models requiring a paid API tier.
+- Added bounded retries with jitter and `Retry-After` support for confirmed service/model overload; only clearly model-specific request/token rate limits trigger 429 failover. Billing, spend-cap, daily-quota, authentication, and deterministic request errors remain visible.
+- Routed candidate ranking, final critique, backup critique, and optional Agentic Video review through the same per-analysis model selection.
+- Added atomic local state containing only the last successful model ID and resumable checkpoints for accepted background interaction IDs. Polling failures preserve the original job instead of submitting duplicate requests.
+- Added regression coverage for overload failover, model-specific 429, daily quota protection, model-not-found skipping, timeout behavior, persisted model selection, background failover, and resume without duplicate job creation.
+
+
 ## 2026-12-27 — Speaker Intelligence (optional local diarization + visual association)
 - Added optional local speaker diarization through pyannote Community-1, with a source-versioned cache containing anonymous timestamped speaker labels only. Audio is decoded to a temporary mono 16 kHz WAV, processed locally, then removed.
 - Added conservative per-shot association between diarization turns and existing tracked faces using synchronized lower-face motion. High-confidence speaker scores now influence the existing HysteresisSelector and predictive camera without replacing composition or render validation.
