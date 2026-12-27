@@ -4,6 +4,7 @@ from modules.gemini_analyzer import (
     AgenticVideoReview,
     ViralSegment,
     _agentic_candidates,
+    _agentic_video_review,
     _build_analysis_cache_key,
     _candidate_overlaps_segments,
     _select_diverse_segments,
@@ -160,3 +161,23 @@ def test_agentic_observations_must_match_candidate_id_and_timestamp_window():
     assert len(verified) == 1
     assert verified[0].candidate_id == 10
     assert verified[0].start_time == 22.0
+
+
+
+def test_agentic_video_skips_sources_below_minimum_duration(tmp_path):
+    source = tmp_path / "short-source.mp4"
+    source.write_bytes(b"test video placeholder")
+    progress = []
+
+    result = _agentic_video_review(
+        api_key="not-used",
+        model_name="gemini-3.8-flash",
+        video_path=source,
+        candidates=[],
+        video_duration=60.0,
+        progress_callback=lambda message, fraction: progress.append((message, fraction)),
+    )
+
+    assert result is None
+    assert progress
+    assert "shorter than" in progress[-1][0]
