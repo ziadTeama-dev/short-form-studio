@@ -1098,6 +1098,7 @@ def _background_json_for_model(
                         raise RuntimeError(
                             f"{operation} could not start on {model_name} after {attempts} "
                             f"attempts because Gemini returned HTTP {status_code or 'model unavailable'}. "
+                            "This is usually temporary service overload; try again later if no fallback is available. "
                             f"Details: {exc}"
                         ) from exc
                     raise RuntimeError(f"{operation} could not start on {model_name}: {exc}") from exc
