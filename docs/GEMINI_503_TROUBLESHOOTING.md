@@ -28,7 +28,9 @@ skips that model and tries the next configured one.
 
 ## What triggers failover
 
-- HTTP 500, 502, 503, and 504: retry the current model, then move to the next.
+- HTTP 408, 500, 502, 503, and 504: retry the current model, then move to the next.
+- Synchronous client-side timeouts: retry the same model first, then switch to a fallback when configured. The timed-out generation may still finish server-side, so duplicate token usage is possible.
+- Background interaction creation does not automatically retry an ambiguous client-side timeout because the server may have accepted the job without returning its interaction ID. The accepted-job checkpoint protects retries after an ID is received; polling a known ID safely retries transient network errors.
 - HTTP 429: fail over only when the error clearly identifies request/token
   rate limiting or temporary high demand. Daily quota, billing, spending-limit,
   and ambiguous quota errors do not trigger model switching because choosing a
@@ -42,9 +44,10 @@ skips that model and tries the next configured one.
 
 ## Background job safety and resuming
 
-Ranking and final critique use background Interactions when enabled. The app
-stores the accepted interaction ID, model ID, and operation in a small local
-checkpoint file. If polling temporarily fails, the next run resumes polling
+Ranking and final critique use background Interactions when enabled. SDK-level
+automatic retries are restricted to one attempt for this client while background
+POSTs are active, preventing transparent duplicate job creation. The app stores
+the accepted interaction ID, model ID, and operation in a small local checkpoint file. If polling temporarily fails, the next run resumes polling
 that same interaction instead of creating another paid job or switching
 models while the original job may still be running. After a confirmed terminal
 failure, the checkpoint is removed and a fallback model may be attempted.
