@@ -271,3 +271,34 @@ def test_background_poll_failure_preserves_job_and_resume_does_not_recreate(monk
     assert client.interactions.create_calls == 1
     assert client.interactions.get_calls == 2
     assert not checkpoint.exists()
+
+
+def test_completed_background_job_clears_checkpoint_even_when_json_is_invalid(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+
+    setup_fast_retry(monkeypatch, create_retries=0, poll_retries=0)
+
+    class Interactions:
+        def create(self, **kwargs):
+            return FakeInteraction(ident="completed-invalid-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            assert id == "completed-invalid-job"
+            return FakeInteraction(status="completed", output_text="not-json")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    checkpoint = tmp_path / "invalid-result.interaction.json"
+    with pytest.raises(ValidationError):
+        ga._background_json(
+            Client(),
+            "gemini-primary",
+            [{"type": "text", "text": "critique"}],
+            ResultSchema,
+            operation="Gemini final critique",
+            checkpoint_path=checkpoint,
+        )
+
+    assert not checkpoint.exists()
