@@ -1382,7 +1382,8 @@ def plan_framing_per_shot(
     duration = max(0.1, end - start)
     windows = split_into_shots(start, end, shot_boundaries)
 
-    frame_dir = path.parent / "framing_plan_frames"
+    # Concurrent clip renders must not delete or overwrite each other's samples.
+    frame_dir = path.parent / "framing_plan_frames" / f"clip_{int(start * 1000)}_{int(end * 1000)}"
     sample_count = max(10, int(samples))
     if speaker_turns:
         desired_samples = int(duration * float(SPEAKER_INTELLIGENCE_SAMPLE_FPS)) + 1
@@ -1455,9 +1456,15 @@ def plan_framing_per_shot(
             shot_records = [(nearest[0], nearest[1], nearest[2])] if nearest else []
             used_nearest_frame = bool(nearest)
         if speaker_turns and shot_records and not used_nearest_frame:
-            shot_frames, speaker_alignment = _apply_speaker_evidence_to_shot(
+            absolute_shot_frames, speaker_alignment = _apply_speaker_evidence_to_shot(
                 shot_records, list(speaker_turns), index,
             )
+            # Speaker matching uses absolute source timestamps; the camera
+            # planner consumes timestamps relative to this shot's start.
+            shot_frames = [
+                (timestamp - shot_start, detections)
+                for timestamp, detections in absolute_shot_frames
+            ]
         elif used_nearest_frame:
             shot_frames = [(0.0, shot_records[0][1])]
             speaker_alignment = {
