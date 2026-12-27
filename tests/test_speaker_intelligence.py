@@ -1,0 +1,89 @@
+from modules.speaker_intelligence import (
+    active_speakers_at,
+    map_speakers_to_faces,
+    map_turns_through_timeline,
+    normalize_speaker_turns,
+)
+
+
+def test_normalize_speaker_turns_drops_invalid_rows_and_clamps_duration():
+    turns = normalize_speaker_turns(
+        [
+            {"start": -1, "end": 2, "speaker_id": "SPEAKER_00"},
+            {"start": 3, "end": 8, "speaker_id": "SPEAKER_01"},
+            {"start": 5, "end": 4, "speaker_id": "SPEAKER_02"},
+            {"start": 1, "end": 2, "speaker_id": ""},
+        ],
+        duration=6,
+    )
+    assert turns == [
+        {"start": 0.0, "end": 2.0, "speaker_id": "SPEAKER_00"},
+        {"start": 3.0, "end": 6.0, "speaker_id": "SPEAKER_01"},
+    ]
+
+
+def test_active_speakers_uses_half_open_intervals_and_preserves_overlap():
+    turns = [
+        {"start": 0.0, "end": 2.0, "speaker_id": "SPEAKER_00"},
+        {"start": 1.0, "end": 3.0, "speaker_id": "SPEAKER_01"},
+    ]
+    assert active_speakers_at(turns, 0.5) == ["SPEAKER_00"]
+    assert active_speakers_at(turns, 1.5) == ["SPEAKER_00", "SPEAKER_01"]
+    assert active_speakers_at(turns, 2.0) == ["SPEAKER_01"]
+    assert active_speakers_at(turns, 3.0) == []
+
+
+def test_audio_visual_mapping_identifies_two_distinct_face_tracks():
+    turns = [
+        {"start": 0.0, "end": 2.0, "speaker_id": "SPEAKER_00"},
+        {"start": 2.0, "end": 4.0, "speaker_id": "SPEAKER_01"},
+    ]
+    observations = []
+    for timestamp in (0.25, 0.75, 1.25, 1.75):
+        observations.extend([
+            {"timestamp": timestamp, "shot_id": 0, "track_id": 10, "mouth_motion": 0.22},
+            {"timestamp": timestamp, "shot_id": 0, "track_id": 20, "mouth_motion": 0.01},
+        ])
+    for timestamp in (2.25, 2.75, 3.25, 3.75):
+        observations.extend([
+            {"timestamp": timestamp, "shot_id": 0, "track_id": 10, "mouth_motion": 0.01},
+            {"timestamp": timestamp, "shot_id": 0, "track_id": 20, "mouth_motion": 0.21},
+        ])
+
+    mapping = map_speakers_to_faces(observations, turns)
+
+    assert mapping[(0, "SPEAKER_00")]["track_id"] == 10
+    assert mapping[(0, "SPEAKER_01")]["track_id"] == 20
+    assert mapping[(0, "SPEAKER_00")]["samples"] == 4
+
+
+def test_audio_visual_mapping_rejects_ambiguous_faces():
+    turns = [{"start": 0.0, "end": 3.0, "speaker_id": "SPEAKER_00"}]
+    observations = []
+    for timestamp in (0.25, 0.75, 1.25, 1.75):
+        observations.extend([
+            {"timestamp": timestamp, "track_id": 10, "mouth_motion": 0.15},
+            {"timestamp": timestamp, "track_id": 20, "mouth_motion": 0.149},
+        ])
+    assert map_speakers_to_faces(observations, turns) == {}
+
+
+def test_audio_visual_mapping_leaves_off_screen_speaker_unassigned():
+    turns = [{"start": 0.0, "end": 3.0, "speaker_id": "SPEAKER_00"}]
+    observations = [
+        {"timestamp": timestamp, "track_id": 10, "mouth_motion": 0.0}
+        for timestamp in (0.25, 0.75, 1.25, 1.75)
+    ]
+    assert map_speakers_to_faces(observations, turns) == {}
+
+
+def test_mapping_turns_through_non_chronological_timeline_segments():
+    turns = [{"start": 3.0, "end": 5.0, "speaker_id": "SPEAKER_00"}]
+    segments = [
+        {"source_start": 0.0, "source_end": 4.0, "output_start": 0.0, "speed": 1.0},
+        {"source_start": 8.0, "source_end": 10.0, "output_start": 4.0, "speed": 1.0},
+    ]
+    mapped = map_turns_through_timeline(turns, segments)
+    assert mapped == [
+        {"start": 3.0, "end": 4.0, "speaker_id": "SPEAKER_00"},
+    ]
