@@ -91,6 +91,13 @@ def _cached_scene_cuts(
     duration: float,
 ) -> list[float]:
     """Reuse completed shot detection across retries of the same source."""
+    if not actual_video_path.is_file():
+        return detect_scene_cuts(
+            actual_video_path,
+            threshold=SHOT_DETECTION_THRESHOLD,
+            min_shot_duration=SHOT_MIN_DURATION,
+            timeout=SHOT_DETECTION_TIMEOUT,
+        )
     try:
         size_bytes = actual_video_path.stat().st_size
     except OSError:
