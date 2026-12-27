@@ -109,3 +109,14 @@ def test_background_json_cancels_on_timeout(monkeypatch):
     else:
         raise AssertionError("expected TimeoutError")
     assert client.interactions.cancelled is True
+
+
+def test_gemini_http_options_include_transient_retries():
+    from google.genai import types
+
+    options = ga._gemini_http_options("v1", 900_000, retry_attempts=4)
+
+    assert isinstance(options, types.HttpOptions)
+    assert options.timeout == 900_000
+    assert options.retry_options.attempts == 4
+    assert options.retry_options.http_status_codes == [408, 429, 500, 502, 503, 504]
