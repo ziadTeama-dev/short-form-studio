@@ -293,7 +293,13 @@ def _weighted_score(
 def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> list[ViralSegment]:
     duration_f = max(1.0, float(duration))
     valid: list[ViralSegment] = []
+    input_count = 0
+    invalid_time_count = 0
+    editorial_rejected_count = 0
+    story_rejected_count = 0
+    overlap_rejected_count = 0
     for seg in segments:
+        input_count += 1
         start = max(0.0, min(float(seg.start_time), max(0.0, duration_f - MIN_CLIP_DURATION)))
         end = max(start + 1.0, min(float(seg.end_time), duration_f))
         if end - start < MIN_CLIP_DURATION and duration_f >= MIN_CLIP_DURATION:
@@ -302,6 +308,7 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
         if end - start > MAX_CLIP_DURATION:
             end = min(duration_f, start + MAX_CLIP_DURATION)
         if end <= start:
+            invalid_time_count += 1
             continue
         seg.start_time = round(start, 2)
         seg.end_time = round(end, 2)
@@ -318,8 +325,10 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
         # Narrative completeness is a hard gate. A clip that is merely catchy
         # but leaves the viewer without the setup or payoff must never ship.
         if seg.editorial_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
+            editorial_rejected_count += 1
             continue
         if not seg.story_complete or seg.story_completeness_score < 80:
+            story_rejected_count += 1
             continue
         cleaned_curve: list[dict[str, float]] = []
         for point in seg.retention_curve:
@@ -347,7 +356,19 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
                 break
         if not overlap:
             unique.append(candidate)
-    return _select_diverse_segments(unique, duration_f, max_count=8)
+        else:
+            overlap_rejected_count += 1
+    normalized = _select_diverse_segments(unique, duration_f, max_count=8)
+    log_event(
+        "clip_normalization",
+        input_count=input_count,
+        invalid_time_count=invalid_time_count,
+        editorial_rejected_count=editorial_rejected_count,
+        story_rejected_count=story_rejected_count,
+        overlap_rejected_count=overlap_rejected_count,
+        output_count=len(normalized),
+    )
+    return normalized
 
 
 def _candidate_text(candidates: list[Candidate], transcript: list[dict[str, Any]] | None = None) -> str:
