@@ -1,27 +1,83 @@
-# Troubleshooting Gemini final-critique HTTP 503
+# Gemini overload handling and multi-model failover
 
-`503 service_unavailable` with a message such as “the model is currently experiencing high demand” is a temporary server-side availability/overload response. It does not by itself mean the API key is invalid or the source video is bad.
+Gemini HTTP 503 indicates temporary service/model unavailability, often described as
+"the model is currently experiencing high demand". This project handles that
+without restarting the video-analysis pipeline.
 
-## What this project does
+## Default model order
 
-- Retriable explicit HTTP `429`, `500`, `502`, `503`, and `504` errors during background critique job creation are retried up to `GEMINI_BACKGROUND_START_RETRIES` additional times (default `2`) with exponential backoff.
-- The same response codes during polling are retried up to `GEMINI_BACKGROUND_POLL_RETRIES` additional times (default `2`) without creating another job.
-- HTTP `400` / schema or request validation errors are not retried because repeating the same request will not fix them.
-- Background job-creation connection timeouts are not retried automatically because the server might have accepted the request even though the client did not receive its response.
-- If the overload persists after the retry budget, the app reports that the critique could not start and recommends retrying later. It does not silently approve clips without final critique.
+The default primary model remains the value of `GEMINI_MODEL` (currently
+`gemini-3.8-flash`). When a request receives a confirmed model/service
+availability failure, the router:
+
+1. Retries the same model with bounded exponential backoff and jitter.
+2. Tries the configured fallback models in order.
+3. Remembers the last successful model for this source-analysis job and uses it
+   for later Gemini stages in the same job.
+
+Default fallbacks:
+
+- `gemini-helium`
+- `gemini-3.5-flash-lite`
+
+Optional additional fallbacks can be configured using
+`GEMINI_EXTRA_FALLBACK_MODELS`. Gemini 4 Neon and Carbon are not enabled by
+default because they require a Paid API tier. Model IDs and API access may vary
+by account; a model-specific 400/404 "model not found"/"unsupported" response
+skips that model and tries the next configured one.
+
+## What triggers failover
+
+- HTTP 500, 502, 503, and 504: retry the current model, then move to the next.
+- HTTP 429: fail over only when the error clearly identifies request/token
+  rate limiting or temporary high demand. Daily quota, billing, spending-limit,
+  and ambiguous quota errors do not trigger model switching because choosing a
+  different model may not fix a project/account-level limit.
+- Model-specific 400/404 errors such as "model not found": skip that model
+  immediately.
+- Authentication, permission, malformed-request, schema, and other
+  deterministic failures are surfaced rather than hidden.
+- Ambiguous synchronous connection timeouts retry the same model only; they
+  do not automatically create an equivalent request on another model.
+
+## Background job safety and resuming
+
+Ranking and final critique use background Interactions when enabled. The app
+stores the accepted interaction ID, model ID, and operation in a small local
+checkpoint file. If polling temporarily fails, the next run resumes polling
+that same interaction instead of creating another paid job or switching
+models while the original job may still be running. After a confirmed terminal
+failure, the checkpoint is removed and a fallback model may be attempted.
+
+Successful ranking and final-critique stages are already cached independently.
+If all models are unavailable, completed stage caches and the active interaction
+checkpoint remain available so the analysis can resume without downloading and
+processing the source video again.
 
 ## Configuration
 
-In `.env`, the optional settings are:
+In the local `.env` file:
 
 ```dotenv
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_FALLBACK_MODELS=gemini-helium,gemini-3.5-flash-lite
+GEMINI_EXTRA_FALLBACK_MODELS=
+GEMINI_FAILOVER_BASE_SECONDS=2.0
 GEMINI_BACKGROUND_START_RETRIES=2
 GEMINI_BACKGROUND_POLL_RETRIES=2
+AI_RANK_RETRIES=2
 AI_CRITIC_RETRIES=2
 ```
 
-The first two settings apply to the default background critique path. `AI_CRITIC_RETRIES` applies when the app uses synchronous final critique (for example, if background execution is unsupported). A value of `0` disables that retry class. Restart Streamlit after changing `.env`.
+The ordered lists are comma-separated. Keep credentials out of logs and source
+control. Restart Streamlit after editing `.env`.
 
-## If 503 continues
+## Important limits
 
-Retry the job after a short interval. If overload persists, use a model already enabled for your Gemini API project by changing `GEMINI_MODEL` in `.env`, then restart the app. Do not paste your API key into logs, screenshots, or support requests. A model fallback is not automatically selected by this patch, because model access, availability, and quality can differ by account.
+Failover improves resilience; it cannot guarantee Gemini availability or
+bypass account quotas, billing limits, permission restrictions, or model
+access policies. The default IDs are selected from Google's current stable
+model documentation, but this code does not validate your private API project's
+model access until a real request is made. A successful fallback is logged by
+operation and model ID; API keys and request contents are never stored in the
+model-router state file.
