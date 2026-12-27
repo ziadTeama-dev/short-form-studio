@@ -403,11 +403,16 @@ def _candidate_text(candidates: list[Candidate], transcript: list[dict[str, Any]
             after = after[:257].rsplit(" ", 1)[0] + "..."
         feature_text = ", ".join(f"{name}={value:.2f}" for name, value in c.signal_features)
         event_text = "; ".join(c.event_evidence) if c.event_evidence else "[none detected / not analyzed]"
+        evidence_label = (
+            "AGENTIC VIDEO OBSERVATIONS (model-derived, timestamped; verify against the source)"
+            if c.source_type == "agentic_video"
+            else "TIMESTAMPED AUDIO/VISUAL SIGNAL EVIDENCE (local heuristic only, not semantic detection)"
+        )
         lines.append(
             f"ID {c.candidate_id} | SOURCE={c.source_type} | CANDIDATE {c.start_time:.2f}-{c.end_time:.2f}s | "
             f"hook_hint={c.hook_hint:.2f} | density_hint={c.density_hint:.2f} | "
             f"local_signals={feature_text or '[not supplied]'}\n"
-            f"TIMESTAMPED AUDIO/VISUAL-SIGNAL EVIDENCE (heuristic only, not semantic detection): {event_text}\n"
+            f"{evidence_label}: {event_text}\n"
             f"SETUP BUFFER (-10s): {before or '[none]'}\n"
             f"MAIN: {excerpt}\n"
             f"PAYOFF BUFFER (+15s): {after or '[none]'}"
