@@ -1,5 +1,9 @@
+import pytest
+
 from modules.speaker_intelligence import (
+    SpeakerIntelligenceError,
     active_speakers_at,
+    diarize_video,
     map_speakers_to_faces,
     map_turns_through_timeline,
     normalize_speaker_turns,
@@ -121,3 +125,13 @@ def test_mapping_turns_through_non_chronological_timeline_segments():
     assert mapped == [
         {"start": 3.0, "end": 4.0, "speaker_id": "SPEAKER_00"},
     ]
+
+
+def test_diarization_requires_token_without_leaking_or_loading_a_model(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not decoded because token validation happens first")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_TOKEN", raising=False)
+
+    with pytest.raises(SpeakerIntelligenceError, match="HF_TOKEN is not set"):
+        diarize_video(source, tmp_path / "cache")
