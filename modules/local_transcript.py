@@ -255,6 +255,7 @@ def get_local_transcript(
     model_size: str = 'small',
     language: str = 'auto',
     preferred_languages: tuple[str, ...] = ('en', 'ar'),
+    source_identity: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from hashlib import sha1
 
@@ -262,7 +263,15 @@ def get_local_transcript(
     validate_media_file(video_path, require_audio=True)
     cache_root = Path(cache_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
-    signature = sha1(f'{video_path.resolve()}:{video_path.stat().st_size}:{video_path.stat().st_mtime_ns}:{model_size}:{language}'.encode()).hexdigest()[:16]
+    # Use the content-derived source identity when available. Job workspaces are
+    # intentionally unique, so keying only by their temporary path/mtime caused
+    # Whisper to transcribe the same upload again after a failed Gemini stage.
+    cache_source = str(source_identity).strip() if source_identity else (
+        f'{video_path.resolve()}:{video_path.stat().st_mtime_ns}'
+    )
+    signature = sha1(
+        f'{cache_source}:{video_path.stat().st_size}:{model_size}:{language}'.encode()
+    ).hexdigest()[:16]
     cache_path = cache_root / f'local_transcript_{signature}.json'
     if cache_path.exists():
         try:
