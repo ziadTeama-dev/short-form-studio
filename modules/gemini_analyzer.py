@@ -24,7 +24,7 @@ from config import (
     GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
     GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
-    GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING,
+    GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING, GEMINI_RANK_TIMEOUT,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .platforms import get_platform_profile
@@ -1937,7 +1937,7 @@ def analyze_transcript(
     from google import genai
     client = genai.Client(
         api_key=api_key,
-        http_options={"api_version": GEMINI_API_VERSION, "timeout": GEMINI_TIMEOUT * 1000},
+        http_options={"api_version": GEMINI_API_VERSION, "timeout": max(GEMINI_TIMEOUT, GEMINI_RANK_TIMEOUT) * 1000},
     )
     transcript_text = "\n".join(
         f"[{float(e.get('start', 0.0)):.2f}] {str(e.get('text', '')).strip()}"
