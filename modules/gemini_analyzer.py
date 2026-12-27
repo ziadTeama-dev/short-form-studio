@@ -170,6 +170,8 @@ class FinalAnalysis(BaseModel):
 
 class AgenticCandidateEvidence(BaseModel):
     candidate_id: int = Field(ge=1)
+    start_time: float = Field(ge=0)
+    end_time: float = Field(ge=0)
     visual_evidence: str = Field(min_length=2, max_length=350)
     audio_evidence: str = Field(min_length=2, max_length=350)
     context_evidence: str = Field(min_length=2, max_length=350)
@@ -563,6 +565,7 @@ For each supplied candidate, report what is actually observable in its exact tim
 - visual_evidence: visible actions, expressions, scene/context, on-screen text, or explicitly "not clear";
 - audio_evidence: audible speech delivery, reaction, sound, or explicitly "not clear";
 - context_evidence: whether the moment makes sense in the larger source;
+- start_time and end_time: the exact sub-window in seconds where the observations are supported, wholly inside that candidate window;
 - confidence: confidence in these observations, not a virality probability.
 Use timestamps in seconds from the original source. Do not infer laughter, emotion, identity, or actions without direct evidence.
 
@@ -593,10 +596,32 @@ SUPPLIED CANDIDATE WINDOWS:
             },
         )
         review = AgenticVideoReview.model_validate_json(_interaction_text(interaction))
-        known_ids = {int(candidate.candidate_id) for candidate in candidates}
-        review.candidate_observations = [
-            item for item in review.candidate_observations if int(item.candidate_id) in known_ids
-        ]
+        candidate_windows_by_id = {
+            int(candidate.candidate_id): (float(candidate.start_time), float(candidate.end_time))
+            for candidate in candidates
+        }
+        verified_observations: list[AgenticCandidateEvidence] = []
+        for item in review.candidate_observations:
+            window = candidate_windows_by_id.get(int(item.candidate_id))
+            if window is None:
+                continue
+            try:
+                observed_start = float(item.start_time)
+                observed_end = float(item.end_time)
+            except (TypeError, ValueError):
+                continue
+            # Reject observations that cannot be anchored inside the exact
+            # candidate window (allowing only small timestamp-rounding drift).
+            if (
+                not math.isfinite(observed_start)
+                or not math.isfinite(observed_end)
+                or observed_end <= observed_start
+                or observed_start < window[0] - 0.5
+                or observed_end > window[1] + 0.5
+            ):
+                continue
+            verified_observations.append(item)
+        review.candidate_observations = verified_observations
         review.additional_moments = review.additional_moments[:GEMINI_AGENTIC_MAX_NEW_CANDIDATES]
         log_event(
             "agentic_video_analysis_complete",
@@ -655,7 +680,8 @@ def _format_agentic_evidence(
         if int(item.candidate_id) not in known_ids:
             continue
         lines.append(
-            f"Candidate {item.candidate_id}: visual={item.visual_evidence}; audio={item.audio_evidence}; "
+            f"Candidate {item.candidate_id} ({item.start_time:.2f}-{item.end_time:.2f}s): "
+            f"visual={item.visual_evidence}; audio={item.audio_evidence}; "
             f"context={item.context_evidence}; observation_confidence={item.confidence}/100."
         )
     lines.append(f"Agentic analysis limitations: {review.limitations}")
