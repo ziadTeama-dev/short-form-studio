@@ -7,6 +7,7 @@
 - Ranking, final critique, backup critique, and optional Agentic Video review share the same active model choice within one analysis. The most recently successful model is saved as a local model ID only.
 - Successful analysis stages retain their existing local checkpoints. Background Interactions store their accepted interaction ID and model ID so polling can resume the same job; the app does not start a duplicate model job while an accepted interaction may still be running.
 - See `docs/GEMINI_503_TROUBLESHOOTING.md` for configuration, failure handling, and API-access limitations.
+- Successfully downloaded YouTube MP4s are reused from a local cache for up to 14 days (8 GB maximum), so a later retry after all Gemini models are temporarily unavailable does not need to download the same source again. User-uploaded media stays outside this YouTube URL cache.
 
 ### AI request timeouts
 Gemini calls are bounded by `GEMINI_TIMEOUT` seconds (default 120s). Final critique retries are bounded: transient HTTP 429/5xx errors retry twice with exponential backoff by default; connection timeouts are not retried during background-job creation to avoid launching duplicate jobs. The SDK uses the stable Gemini API v1 by default.
