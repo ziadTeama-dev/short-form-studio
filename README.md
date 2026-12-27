@@ -10,6 +10,16 @@ This version uses editorial per-shot reframing, stronger false-positive rejectio
 
 A Streamlit app and Python CLI that turn YouTube videos or local uploads into short vertical clips using transcript analysis, sampled video frames, Gemini structured analysis, shot-aware reframing, optional burned-in captions, platform-aware safe zones, and an **FFmpeg-native rendering pipeline**.
 
+## Phase 1 — Agentic video understanding and reliable multi-clip selection
+
+- The requested **Max clips** value now flows from Streamlit/CLI through the shared pipeline into Gemini analysis and the analysis cache identity. Final critique is asked to return up to that number when enough independent candidates genuinely pass the same editorial and story gates.
+- When the first critique returns fewer usable clips than requested, a bounded recovery critique checks unused shortlisted candidates. It cannot re-use retained candidate IDs or overlapping time ranges, and it does not relax story-completeness, provenance, or duplicate checks.
+- Analysis logs include candidate counts at prefiltering, ranking, shortlisting, final validation, recovery, normalization, and completion. Normalization now records rejection counts so a one-clip outcome can be traced to a specific gate instead of guessed.
+- **Agentic Video is optional and off by default.** In Streamlit it requires a separate explicit checkbox for uploading the complete source video, including audio, to Google Gemini. The CLI equivalent is the explicit `--agentic-video` flag. Use it only for media you are authorized to share.
+- Agentic mode uses a separate `v1beta` Gemini client, temporarily uploads the source through Files API, waits for `ACTIVE`, adds timestamp-grounded audio/visual observations and any valid missed moments to the existing candidate pipeline, and attempts to delete the uploaded file after analysis. API/model/account failures are logged and fall back to the existing transcript + candidate-frame pipeline. File-deletion failures are logged and may require manual cleanup in the provider console.
+- Set `GEMINI_AGENTIC_*` in `.env` to customize upload polling, request timeout, and the number of additional moments. `GEMINI_AGENTIC_VIDEO_ENABLED=true` only sets the UI checkbox default; it does **not** bypass the separate user consent checkbox. The SDK dependency is `google-genai>=2.34.0`.
+- Agentic Video requires a model/account/API combination that currently supports the feature. Google reported a service-side regression in October 2026 and later announced a fix; the static fallback remains necessary because provider availability can change. These additions are not a claim of measured retention or editorial-quality improvement; validate with rights-cleared test videos and the benchmark workflow.
+
 ## Reliability repair notes (2026-10)
 
 - Streamlit and CLI now call the same `modules.pipeline` core. The Streamlit flow exposes AI-ranked candidate previews and lets users include/exclude clips and edit start/end times before rendering.
