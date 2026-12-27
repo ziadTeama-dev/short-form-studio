@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,6 +85,122 @@ def _copy_video_and_hash(source: Path, destination: Path) -> str:
             digest.update(block)
             dst.write(block)
     return digest.hexdigest()[:12]
+
+
+YOUTUBE_SOURCE_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
+YOUTUBE_SOURCE_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
+
+
+def _youtube_source_cache_dir() -> Path:
+    return Path(CACHE_DIR) / "youtube_sources"
+
+
+def _prune_youtube_source_cache(directory: Path, *, protected: Path | None = None) -> None:
+    """Keep the YouTube source cache bounded and remove old unused files."""
+    try:
+        files = [item for item in directory.glob("*.mp4") if item.is_file()]
+        now = time.time()
+        for item in files:
+            if protected is not None and item.resolve() == protected.resolve():
+                continue
+            try:
+                if now - item.stat().st_mtime > YOUTUBE_SOURCE_CACHE_TTL_SECONDS:
+                    item.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+        files = sorted(
+            (item for item in directory.glob("*.mp4") if item.is_file()),
+            key=lambda item: item.stat().st_mtime,
+        )
+        total_bytes = sum(item.stat().st_size for item in files)
+        for item in files:
+            if total_bytes <= YOUTUBE_SOURCE_CACHE_MAX_BYTES:
+                break
+            if protected is not None and item.resolve() == protected.resolve():
+                continue
+            try:
+                size = item.stat().st_size
+                item.unlink(missing_ok=True)
+                total_bytes -= size
+            except OSError:
+                continue
+    except OSError as exc:
+        log_event("youtube_source_cache_prune_failed", error=str(exc)[:300])
+
+
+def _find_cached_youtube_source(video_id: str, expected_duration: float) -> Path | None:
+    """Return a validated, recent source file so failed AI requests do not redownload it."""
+    directory = _youtube_source_cache_dir()
+    cached_path = directory / f"{video_id}.mp4"
+    if not cached_path.is_file():
+        return None
+    try:
+        age = time.time() - cached_path.stat().st_mtime
+        if age > YOUTUBE_SOURCE_CACHE_TTL_SECONDS:
+            cached_path.unlink(missing_ok=True)
+            return None
+        metadata = validate_media_file(cached_path, require_audio=False)
+        cached_duration = float(metadata.get("duration", 0.0) or 0.0)
+        tolerance = max(2.5, float(expected_duration) * 0.005)
+        if cached_duration <= 0 or abs(cached_duration - float(expected_duration)) > tolerance:
+            cached_path.unlink(missing_ok=True)
+            log_event(
+                "youtube_source_cache_invalidated",
+                video_id=video_id,
+                expected_duration=round(float(expected_duration), 3),
+                cached_duration=round(cached_duration, 3),
+            )
+            return None
+        # Refresh LRU age and keep this active source protected while pruning.
+        cached_path.touch()
+        _prune_youtube_source_cache(directory, protected=cached_path)
+        log_event(
+            "youtube_source_cache_hit",
+            video_id=video_id,
+            size_bytes=cached_path.stat().st_size,
+        )
+        return cached_path
+    except Exception as exc:
+        cached_path.unlink(missing_ok=True)
+        log_event("youtube_source_cache_invalidated", video_id=video_id, error=str(exc)[:300])
+        return None
+
+
+def _persist_youtube_source(
+    source_path: Path,
+    video_id: str,
+    job_id: str,
+    expected_duration: float,
+) -> Path:
+    """Atomically cache a successfully downloaded source; fail soft if storage is unavailable."""
+    directory = _youtube_source_cache_dir()
+    target = directory / f"{video_id}.mp4"
+    temporary = directory / f".{video_id}.{job_id}.tmp.mp4"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if not source_path.is_file():
+            return source_path
+        shutil.copy2(source_path, temporary)
+        metadata = validate_media_file(temporary, require_audio=False)
+        cached_duration = float(metadata.get("duration", 0.0) or 0.0)
+        tolerance = max(2.5, float(expected_duration) * 0.005)
+        if cached_duration <= 0 or abs(cached_duration - float(expected_duration)) > tolerance:
+            raise RuntimeError("Downloaded source duration did not match YouTube metadata.")
+        temporary.replace(target)
+        target.touch()
+        _prune_youtube_source_cache(directory, protected=target)
+        log_event(
+            "youtube_source_cache_saved",
+            video_id=video_id,
+            size_bytes=target.stat().st_size,
+        )
+        return target
+    except Exception as exc:
+        log_event("youtube_source_cache_write_failed", video_id=video_id, error=str(exc)[:300])
+        return source_path
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _cached_scene_cuts(
@@ -672,10 +790,20 @@ def prepare_youtube(
         has_youtube_transcript = len(transcript) >= 3
         on_progress(22, "YouTube transcript ready" if has_youtube_transcript else "No usable YouTube transcript")
 
-        video_path = workspace / "source" / f"source_{video_id}.mp4"
-        on_progress(28, "Downloading and normalizing source video…")
-        actual_video_path = Path(download_video(url, video_path))
         source_id = video_id
+        actual_video_path = _find_cached_youtube_source(video_id, duration)
+        if actual_video_path is None:
+            video_path = workspace / "source" / f"source_{video_id}.mp4"
+            on_progress(28, "Downloading and normalizing source video…")
+            downloaded_video_path = Path(download_video(url, video_path))
+            actual_video_path = _persist_youtube_source(
+                downloaded_video_path,
+                video_id,
+                job_id,
+                duration,
+            )
+        else:
+            on_progress(28, "Reusing the validated local YouTube source cache…")
         source_meta = validate_media_file(actual_video_path, require_audio=False)
         has_audio = bool(source_meta.get("has_audio", False))
         on_progress(38, "Video downloaded and validated")
