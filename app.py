@@ -420,9 +420,25 @@ with st.expander("Privacy: what is sent to Gemini?", expanded=True):
         "provider-side handling can vary by API feature and account terms."
     )
     ai_consent = st.checkbox("I understand and consent to sending transcript text and sampled frames to Google Gemini for this analysis.", key="gemini_data_consent")
+    agentic_video_enabled = st.checkbox(
+        "Enable Agentic Video Understanding (optional)",
+        value=False,
+        help="Uploads the complete source video, including audio, to Gemini for targeted video inspection. This is separate from transcript/frame analysis.",
+    )
+    agentic_video_consent = False
+    if agentic_video_enabled:
+        st.warning(
+            "Agentic mode uploads the full video and its audio to Google Gemini for analysis. "
+            "Use it only for media you are authorized to share."
+        )
+        agentic_video_consent = st.checkbox(
+            "I explicitly consent to uploading the full source video (including audio) to Google Gemini.",
+            key="gemini_full_video_consent",
+        )
 
 source_ready = bool(
     api_key and ai_consent
+    and (not agentic_video_enabled or agentic_video_consent)
     and ((source_mode == "YouTube" and url) or (
         source_mode == "Upload video" and uploaded_file
         and uploaded_file.size <= MAX_UPLOAD_SIZE_MB * 1024 * 1024
@@ -450,6 +466,7 @@ if run:
         clean_audio=clean_audio,
         audio_event_analysis_enabled=audio_event_analysis_enabled,
         visual_motion_analysis_enabled=visual_motion_analysis_enabled,
+        agentic_video_enabled=agentic_video_enabled,
         export_subtitles=export_subtitles,
         export_thumbnail=export_thumbnail,
         local_language=local_language,
