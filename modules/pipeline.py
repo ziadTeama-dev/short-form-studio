@@ -118,7 +118,12 @@ def _cached_scene_cuts(
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             cache_path.unlink(missing_ok=True)
 
-    cuts = _cached_scene_cuts(actual_video_path, source_id, duration)
+    cuts = detect_scene_cuts(
+        actual_video_path,
+        threshold=SHOT_DETECTION_THRESHOLD,
+        min_shot_duration=SHOT_MIN_DURATION,
+        timeout=SHOT_DETECTION_TIMEOUT,
+    )
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = cache_path.with_name(f"{cache_path.stem}.tmp")
     try:
@@ -523,12 +528,7 @@ def _analyze_candidates(
     """Shared analysis stage used by Streamlit review and the headless CLI."""
     platform_profile = get_platform_profile(options.platform)
     on_progress(45, "Detecting scene / shot boundaries…")
-    cuts = detect_scene_cuts(
-        actual_video_path,
-        threshold=SHOT_DETECTION_THRESHOLD,
-        min_shot_duration=SHOT_MIN_DURATION,
-        timeout=SHOT_DETECTION_TIMEOUT,
-    )
+    cuts = _cached_scene_cuts(actual_video_path, source_id, duration)
     shot_boundaries = build_shot_boundaries(cuts, duration)
     on_progress(48, f"Detected {max(1, len(shot_boundaries) - 1)} shots")
 
