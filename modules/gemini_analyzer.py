@@ -24,7 +24,7 @@ from config import (
     GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
     GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
-    GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
+    GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .platforms import get_platform_profile
@@ -239,6 +239,138 @@ def _analysis_cache_path(cache_dir: Path, key: str) -> Path:
     fingerprint = _analysis_cache_fingerprint()
     safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
     return cache_dir / f"{ANALYSIS_CACHE_VERSION}_{fingerprint}_{safe_key}.json"
+
+
+def _stage_cache_path(cache_dir: Path, stage: str, key: str) -> Path:
+    """Build a versioned path for a successfully completed analysis stage."""
+    safe_stage = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stage))
+    fingerprint = _analysis_cache_fingerprint()
+    digest = hashlib.sha256(f"{ANALYSIS_CACHE_VERSION}:{stage}:{key}".encode("utf-8")).hexdigest()[:24]
+    return cache_dir / "stages" / f"{ANALYSIS_CACHE_VERSION}_{fingerprint}_{safe_stage}_{digest}.json"
+
+
+def _read_stage_cache(path: Path, schema: type[BaseModel], *, stage: str) -> Any | None:
+    """Load a validated checkpoint; malformed/old checkpoints are ignored safely."""
+    if not path.is_file():
+        return None
+    try:
+        result = schema.model_validate_json(path.read_text(encoding="utf-8"))
+        log_event("analysis_stage_cache_hit", stage=stage, cache_file=path.name)
+        return result
+    except Exception as exc:
+        log_event(
+            "analysis_stage_cache_invalid",
+            stage=stage,
+            cache_file=path.name,
+            error=str(exc)[:240],
+        )
+        return None
+
+
+def _write_stage_cache(path: Path, value: BaseModel, *, stage: str) -> None:
+    """Persist a completed AI stage atomically so later stages can be resumed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.stem}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            value.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+        log_event("analysis_stage_cache_saved", stage=stage, cache_file=path.name)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _candidate_fingerprint(candidates: list[Candidate]) -> str:
+    payload = [
+        {
+            "id": int(candidate.candidate_id),
+            "start": round(float(candidate.start_time), 3),
+            "end": round(float(candidate.end_time), 3),
+            "text": str(candidate.text or ""),
+            "source_type": str(candidate.source_type or ""),
+            "features": list(candidate.signal_features),
+            "evidence": list(candidate.event_evidence),
+        }
+        for candidate in candidates
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _frame_evidence_fingerprint(evidence: list[dict[str, Any]]) -> str:
+    rows: list[dict[str, Any]] = []
+    for item in evidence:
+        try:
+            path = Path(item["path"])
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
+            rows.append({
+                "candidate_id": int(item["candidate_id"]),
+                "timestamp": round(float(item["timestamp"]), 3),
+                "frame_sha256": digest,
+            })
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+    return hashlib.sha256(
+        json.dumps(rows, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _background_mode_unsupported(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(token in message for token in (
+        "background", "not supported", "unsupported", "invalid_argument",
+        "bad request", "400", "method not allowed",
+    ))
+
+
+def _run_candidate_ranking(
+    client: Any,
+    model_name: str,
+    input_parts: list[dict[str, Any]],
+    *,
+    cache_path: Path | None = None,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> CandidateRanking:
+    """Rank candidates in background mode and reuse a successful ranking on retry."""
+    if cache_path is not None:
+        cached = _read_stage_cache(cache_path, CandidateRanking, stage="candidate_ranking")
+        if cached is not None:
+            _progress(progress_callback, "Restored Gemini candidate ranking from the local stage cache…", 0.48)
+            return cached
+
+    if GEMINI_BACKGROUND_RANKING:
+        try:
+            ranking = _background_json(
+                client, model_name, input_parts, CandidateRanking,
+                operation="Gemini candidate ranking",
+                progress_callback=progress_callback,
+            )
+        except Exception as exc:
+            if not _background_mode_unsupported(exc):
+                raise
+            _progress(
+                progress_callback,
+                "Gemini background ranking is unavailable for this model/account; using the longer-timeout synchronous path…",
+                0.34,
+            )
+            ranking = _call_json(
+                client, model_name, input_parts, CandidateRanking,
+                retries=AI_RANK_RETRIES,
+                operation="Gemini candidate ranking",
+            )
+    else:
+        ranking = _call_json(
+            client, model_name, input_parts, CandidateRanking,
+            retries=AI_RANK_RETRIES,
+            operation="Gemini candidate ranking",
+        )
+
+    if cache_path is not None:
+        _write_stage_cache(cache_path, ranking, stage="candidate_ranking")
+    return ranking
 
 
 def _write_analysis_cache(path: Path, segments: list[ViralSegment]) -> None:
