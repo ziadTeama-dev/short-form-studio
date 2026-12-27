@@ -137,6 +137,15 @@ class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
         self.mocks["analyze_transcript"].assert_called_once()
         self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["frame_paths"], [])
 
+    def test_requested_clip_count_and_agentic_video_mode_reach_analyzer(self):
+        options = self.pipeline.PipelineOptions(
+            concurrency=1, max_clips=5, agentic_video_enabled=True,
+        )
+        self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        call = self.mocks["analyze_transcript"].call_args.kwargs
+        self.assertEqual(call["max_clips"], 5)
+        self.assertTrue(call["agentic_video_enabled"])
+
     def test_creator_brief_and_candidate_frame_workspace_flow_to_analyzer(self):
         brief = {
             "content_goal": "funny moments",
