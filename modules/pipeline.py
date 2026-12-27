@@ -19,6 +19,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from config import (
@@ -46,8 +47,10 @@ from config import (
     CLEAN_AUDIO_BY_DEFAULT,
 )
 from modules.analytics import append_clip_record, default_ledger_path
+from modules.audio_events import analyze_audio_events
+from modules.visual_events import analyze_visual_motion_events
 from modules.captions import resolve_caption_selection
-from modules.ffmpeg_utils import ensure_h264_mp4, find_ffmpeg, validate_media_file
+from modules.ffmpeg_utils import ensure_h264_mp4, find_ffmpeg, run_command, validate_media_file
 from modules.gemini_analyzer import _analysis_cache_fingerprint, analyze_transcript
 from modules.local_transcript import get_local_transcript
 from modules.observability import StageTimer, log_event, new_job_id
@@ -58,6 +61,7 @@ from modules.subtitles import write_sidecar_captions
 from modules.thumbnail import extract_cover_frame
 from modules.utils import cleanup_temp_files, make_output_filename
 from modules.video_processor import ProcessClipResult, process_clip, sample_frames
+from modules.timeline_editor import compose_edit_timelines, create_timeline_montage
 from modules.workspace import create_workspace, remove_workspace
 
 ProgressCallback = Callable[[int, str], None]
@@ -96,6 +100,8 @@ class PipelineOptions:
     normalize_loudness: bool = NORMALIZE_LOUDNESS_BY_DEFAULT
     tighten_pacing: bool = TIGHTEN_PACING_BY_DEFAULT
     clean_audio: bool = CLEAN_AUDIO_BY_DEFAULT
+    audio_event_analysis_enabled: bool = True
+    visual_motion_analysis_enabled: bool = False
     export_subtitles: bool = EXPORT_SUBTITLES_BY_DEFAULT
     export_thumbnail: bool = EXPORT_THUMBNAIL_BY_DEFAULT
     concurrency: int = RENDER_CONCURRENCY
@@ -117,6 +123,7 @@ class ClipResult:
     srt_path: str | None = None
     vtt_path: str | None = None
     thumbnail_path: str | None = None
+    edit_timeline_path: str | None = None
     jump_cuts_applied: bool = False
     seconds_removed_by_pacing: float = 0.0
 
@@ -146,7 +153,9 @@ class PreparedJob:
     options: PipelineOptions
     shot_boundaries: list[float]
     segments: list[Any]
+    has_audio: bool = True
     _consumed: bool = False
+    project_id: str | None = None
 
 
 class PipelineError(RuntimeError):
@@ -200,6 +209,8 @@ def _render_one_clip(
     source_id: str,
     options: PipelineOptions,
     platform_profile,
+    source_has_audio: bool = True,
+    source_duration: float | None = None,
 ) -> ClipResult:
     timer = StageTimer(job_id, f"render_clip_{idx}")
     filename = make_output_filename(idx, source_id, options.platform, job_id=job_id)
@@ -215,33 +226,66 @@ def _render_one_clip(
     # Transcript edits are per approved candidate. The original job transcript
     # stays immutable and remains the default for every other candidate.
     clip_transcript = getattr(segment, "transcript_override", None) or transcript_for_render
+    edit_ranges = getattr(segment, "edit_ranges", None) or []
+    render_source_path = actual_video_path
+    render_start = float(segment.start_time)
+    render_end = float(segment.end_time)
+    render_transcript = clip_transcript
+    render_shots = list(shot_boundaries)
+    source_to_montage = None
+    temporary = TemporaryDirectory(prefix="shortform_timeline_", dir=str(TEMP_DIR)) if edit_ranges else None
+    try:
+        if edit_ranges:
+            montage_path = Path(temporary.name) / "timeline_montage.mp4"
+            render_source_path, source_to_montage = create_timeline_montage(
+                find_ffmpeg(), actual_video_path, montage_path, edit_ranges,
+                source_duration=float(source_duration or getattr(segment, "source_duration", 0) or segment.end_time),
+                clip_start=float(segment.start_time), clip_end=float(segment.end_time),
+                has_audio=source_has_audio,
+            )
+            render_start, render_end = 0.0, source_to_montage.output_duration
+            render_transcript = source_to_montage.map_transcript(clip_transcript)
+            mapped_shots = [
+                mapped for boundary in shot_boundaries
+                if (mapped := source_to_montage.map_source_time(float(boundary))) is not None
+            ]
+            piece_boundaries = [float(piece.output_start) for piece in source_to_montage.segments[1:]]
+            render_shots = sorted({round(float(value), 4) for value in [*mapped_shots, *piece_boundaries] if render_start < float(value) < render_end})
 
-    result = process_clip(
-        actual_video_path,
-        output_path,
-        segment.start_time,
-        segment.end_time,
-        transcript=clip_transcript,
-        add_captions=add_captions,
-        caption_style=resolved_preset,
-        caption_preset=resolved_preset,
-        caption_theme=theme,
-        caption_layout=resolved_layout,
-        caption_language=options.caption_language,
-        caption_debug=options.caption_debug,
-        platform=options.platform,
-        reframing_strategy=(
-            options.reframing_override if options.reframing_override != "auto"
-            else getattr(segment, "reframing_strategy", "smooth_face")
-        ),
-        shot_boundaries=shot_boundaries,
-        content_type=getattr(segment, "content_type", None),
-        normalize_loudness=options.normalize_loudness,
-        tighten_pacing=options.tighten_pacing,
-        clean_audio=options.clean_audio,
-        return_details=True,
-    )
-    assert isinstance(result, ProcessClipResult)
+        result = process_clip(
+            render_source_path,
+            output_path,
+            render_start,
+            render_end,
+            transcript=render_transcript,
+            add_captions=add_captions,
+            caption_style=resolved_preset,
+            caption_preset=resolved_preset,
+            caption_theme=theme,
+            caption_layout=resolved_layout,
+            caption_language=options.caption_language,
+            caption_debug=options.caption_debug,
+            platform=options.platform,
+            # Preserve AUTO all the way into process_clip; Gemini's preference is
+            # a soft hint consumed by the per-shot planner, not a legacy override.
+            reframing_strategy=(options.reframing_override or "auto"),
+            reframing_hint=getattr(segment, "reframing_strategy", None),
+            shot_boundaries=render_shots,
+            content_type=getattr(segment, "content_type", None),
+            normalize_loudness=options.normalize_loudness,
+            tighten_pacing=options.tighten_pacing,
+            clean_audio=options.clean_audio,
+            return_details=True,
+        )
+        assert isinstance(result, ProcessClipResult)
+        final_edit_timeline = result.edit_timeline
+        if source_to_montage is not None and final_edit_timeline is not None:
+            # ProcessClipResult is immutable; keep the composed canonical EDL
+            # separate from the processor's intermediate montage-relative EDL.
+            final_edit_timeline = compose_edit_timelines(source_to_montage, final_edit_timeline)
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
 
     media_meta = validate_rendered_clip(
         output_path,
@@ -249,7 +293,7 @@ def _render_one_clip(
         max_duration=90.0,
         expected_width=platform_profile.width,
         expected_height=platform_profile.height,
-        require_audio=True,
+        require_audio=source_has_audio,
     )
 
     clip = ClipResult(
@@ -260,13 +304,31 @@ def _render_one_clip(
         seconds_removed_by_pacing=result.seconds_removed_by_pacing,
     )
 
+    # Save the canonical edit mapping next to the export so source/output time
+    # relationships can be audited and reused by downstream tooling.
+    if final_edit_timeline is not None:
+        try:
+            clip.edit_timeline_path = final_edit_timeline.save(output_path.with_suffix(".edl.json"))
+        except Exception as exc:
+            log_event("edit_timeline_export_failed", job_id=job_id, clip_index=idx, error=str(exc))
+
     # Bonus artifacts are best-effort: a failure here should never fail an
     # otherwise-successful render.
     if options.export_subtitles:
         try:
-            written = write_sidecar_captions(
-                clip_transcript, result.start_time, result.end_time, output_path,
-            )
+            if final_edit_timeline is not None:
+                # Sidecars use the final output timeline, not source timestamps;
+                # this is essential when silence removal creates internal cuts.
+                sidecar_transcript = final_edit_timeline.map_transcript(clip_transcript)
+                written = write_sidecar_captions(
+                    sidecar_transcript, 0.0, final_edit_timeline.output_duration, output_path,
+                )
+            else:
+                # Backward-compatible path for injected/older processors which
+                # do not yet provide an EDL.
+                written = write_sidecar_captions(
+                    clip_transcript, result.start_time, result.end_time, output_path,
+                )
             clip.srt_path = written.get("srt")
             clip.vtt_path = written.get("vtt")
         except Exception as exc:
@@ -275,8 +337,15 @@ def _render_one_clip(
     if options.export_thumbnail:
         try:
             thumb_path = output_path.with_suffix(".cover.jpg")
+            if final_edit_timeline and final_edit_timeline.metadata.get("manual_timeline_edit"):
+                # Cover frames come from the source interval that opens the final
+                # output, not from montage-relative timestamps.
+                cover_start = final_edit_timeline.segments[0].source_start
+                cover_end = final_edit_timeline.segments[0].source_end
+            else:
+                cover_start, cover_end = result.start_time, result.end_time
             clip.thumbnail_path = extract_cover_frame(
-                actual_video_path, result.start_time, result.end_time, thumb_path,
+                actual_video_path, cover_start, cover_end, thumb_path,
             )
         except Exception as exc:
             log_event("thumbnail_failed", job_id=job_id, clip_index=idx, error=str(exc))
@@ -294,6 +363,7 @@ def _render_one_clip(
                 "output_filename": Path(clip.path).name,
                 "source_start_seconds": float(segment.start_time),
                 "source_end_seconds": float(segment.end_time),
+                "source_edit_ranges": getattr(segment, "edit_ranges", []) or [],
                 "platform": options.platform,
                 "model_name": options.model_name,
                 "analysis_prompt_fingerprint": _analysis_cache_fingerprint(),
@@ -303,6 +373,11 @@ def _render_one_clip(
                 "hook_score": getattr(segment, "hook_score", None),
                 "story_completeness_score": getattr(segment, "story_completeness_score", None),
                 "story_complete_estimate": getattr(segment, "story_complete", None),
+                "story_integrity_decision": getattr(segment, "story_integrity_decision", "REVIEW"),
+                "story_integrity_issues": getattr(segment, "story_integrity_issues", []),
+                "boundary_repair_actions": getattr(segment, "boundary_repair_actions", []),
+                "original_start_seconds": getattr(segment, "original_start_time", None),
+                "original_end_seconds": getattr(segment, "original_end_time", None),
                 "hook_type": getattr(segment, "hook_type", "unknown"),
                 "editorial_reason": getattr(segment, "reason", None),
                 "topics": getattr(segment, "topics", []),
@@ -333,6 +408,8 @@ def _render_all(
     source_id: str,
     options: PipelineOptions,
     on_progress: ProgressCallback,
+    source_has_audio: bool = True,
+    source_duration: float | None = None,
 ) -> tuple[list[ClipResult], list[str]]:
     platform_profile = get_platform_profile(options.platform)
     clips: list[ClipResult] = []
@@ -348,6 +425,7 @@ def _render_all(
                 job_id=job_id, idx=idx, segment=segment, actual_video_path=actual_video_path,
                 transcript_for_render=transcript_for_render, shot_boundaries=shot_boundaries,
                 source_id=source_id, options=options, platform_profile=platform_profile,
+                source_has_audio=source_has_audio, source_duration=source_duration,
             )
             return idx, clip, None
         except Exception as exc:
@@ -393,6 +471,8 @@ def _analyze_candidates(
     api_key: str,
     options: PipelineOptions,
     on_progress: ProgressCallback,
+    source_has_audio: bool = True,
+    audio_event_analysis_enabled: bool | None = None,
 ) -> tuple[list[Any], list[float]]:
     """Shared analysis stage used by Streamlit review and the headless CLI."""
     platform_profile = get_platform_profile(options.platform)
@@ -405,6 +485,48 @@ def _analyze_candidates(
     )
     shot_boundaries = build_shot_boundaries(cuts, duration)
     on_progress(48, f"Detected {max(1, len(shot_boundaries) - 1)} shots")
+
+    audio_events: list[dict[str, Any]] = []
+    enabled = options.audio_event_analysis_enabled if audio_event_analysis_enabled is None else bool(audio_event_analysis_enabled)
+    if enabled and source_has_audio:
+        on_progress(49, "Checking timestamped audio-energy changes (local heuristic; no semantic labels)…")
+        try:
+            try:
+                source_size = actual_video_path.stat().st_size
+            except OSError:
+                source_size = 0
+            cache_identity = f"{source_id}_{source_size}_{int(round(duration * 1000))}"
+            audio_cache_path = Path(CACHE_DIR) / "audio_events" / f"{cache_identity}_audio-events-v1.json"
+            audio_events = analyze_audio_events(actual_video_path, cache_path=audio_cache_path)
+            log_event(
+                "audio_event_analysis_complete", source_id=source_id,
+                event_count=len(audio_events), detector="rms_window_heuristic_v1",
+            )
+        except Exception as exc:
+            # The detector is optional and must never prevent the source from
+            # proceeding through the existing transcript/visual analysis.
+            log_event("audio_event_analysis_skipped", source_id=source_id, error=str(exc)[:240])
+            audio_events = []
+
+    visual_events: list[dict[str, Any]] = []
+    if options.visual_motion_analysis_enabled:
+        on_progress(50, "Measuring sparse optical-flow changes (experimental visual heuristic)…")
+        try:
+            try:
+                source_size = actual_video_path.stat().st_size
+            except OSError:
+                source_size = 0
+            cache_identity = f"{source_id}_{source_size}_{int(round(duration * 1000))}"
+            visual_cache_path = Path(CACHE_DIR) / "visual_events" / f"{cache_identity}_visual-motion-v1.json"
+            visual_events = analyze_visual_motion_events(actual_video_path, cache_path=visual_cache_path)
+            log_event(
+                "visual_motion_analysis_complete", source_id=source_id,
+                event_count=len(visual_events), detector="sparse_optical_flow_v1",
+            )
+        except Exception as exc:
+            # Experimental visual motion is optional; never block regular discovery.
+            log_event("visual_motion_analysis_skipped", source_id=source_id, error=str(exc)[:240])
+            visual_events = []
 
     frames_dir = workspace / "analysis" / "frames"
     try:
@@ -435,10 +557,16 @@ def _analyze_candidates(
         creator_brief=options.creator_brief,
         video_path=actual_video_path,
         candidate_frame_dir=workspace / "analysis" / "candidate_frames",
+        audio_events=audio_events,
+        visual_events=visual_events,
     )
     segments = list(segments[: options.max_clips])
     if not segments:
-        raise PipelineError(f"No candidate clips were produced for {platform_profile.label}.")
+        raise PipelineError(
+            f"No publishable clips were found for {platform_profile.label}. The source may not contain "
+            "enough verifiable highlights, or the available speech/visual evidence may be insufficient. "
+            "Try a longer or clearer source, or check the detected shots. No filler clips were created."
+        )
     on_progress(68, f"Prepared {len(segments)} candidate moments for review")
     return segments, shot_boundaries
 
@@ -487,6 +615,8 @@ def prepare_youtube(
         on_progress(28, "Downloading and normalizing source video…")
         actual_video_path = Path(download_video(url, video_path))
         source_id = video_id
+        source_meta = validate_media_file(actual_video_path, require_audio=False)
+        has_audio = bool(source_meta.get("has_audio", False))
         on_progress(38, "Video downloaded and validated")
 
         on_progress(40, "Generating local word-level transcript from the actual audio…")
@@ -494,13 +624,16 @@ def prepare_youtube(
         local_transcript: list[dict[str, Any]] = []
         local_meta: dict[str, Any] = {}
         local_error = None
-        try:
-            local_transcript, local_meta = get_local_transcript(
-                actual_video_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
-                language=LOCAL_TRANSCRIPT_LANGUAGE,
-            )
-        except Exception as exc:
-            local_error = exc
+        if has_audio:
+            try:
+                local_transcript, local_meta = get_local_transcript(
+                    actual_video_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
+                    language=LOCAL_TRANSCRIPT_LANGUAGE,
+                )
+            except Exception as exc:
+                local_error = exc
+        else:
+            local_meta = {"engine": "no audio stream"}
         if len(local_transcript) >= 3:
             transcript = local_transcript
             caption_transcript = local_transcript
@@ -509,11 +642,12 @@ def prepare_youtube(
             caption_transcript = transcript
             on_progress(43, "Using YouTube transcript as fallback for captions (estimated word timing)")
         else:
-            detail = f" Details: {local_error}" if local_error else ""
-            raise PipelineError(
-                "No usable transcript is available for this video. Neither YouTube captions "
-                "nor local speech recognition produced enough text." + detail
-            )
+            # Transcript-free sources (gameplay, silent video, music-led edits,
+            # action footage) proceed through visual-first scene-window review.
+            # ASR failure is not a reason to reject video that has visual evidence.
+            transcript = []
+            caption_transcript = None
+            on_progress(43, "No usable speech transcript; continuing with visual-first discovery")
 
         # Never attach a secret to metadata returned to the UI or saved in state.
         info = dict(info)
@@ -521,12 +655,13 @@ def prepare_youtube(
             workspace=workspace, actual_video_path=actual_video_path,
             transcript=transcript, info=info, source_id=source_id, duration=duration,
             api_key=api_key, options=options, on_progress=on_progress,
+            source_has_audio=has_audio,
         )
         prepared = PreparedJob(
             job_id=job_id, workspace=workspace, actual_video_path=actual_video_path,
             transcript=transcript, caption_transcript=caption_transcript, info=info,
             source_id=source_id, duration=duration, options=options,
-            shot_boundaries=shot_boundaries, segments=segments,
+            shot_boundaries=shot_boundaries, segments=segments, has_audio=has_audio,
         )
         success = True
         return prepared
@@ -575,7 +710,8 @@ def prepare_upload(
         raw_path = workspace / "source" / f"upload_{job_id}{suffix}"
         source_id = _copy_video_and_hash(src, raw_path)
         on_progress(5, "Validating uploaded video…")
-        meta = validate_media_file(raw_path, require_audio=True)
+        meta = validate_media_file(raw_path, require_audio=False)
+        has_audio = bool(meta.get("has_audio", False))
         duration = float(meta["duration"])
         if duration <= 0:
             raise PipelineError("Could not determine the uploaded video's duration.")
@@ -583,10 +719,16 @@ def prepare_upload(
             raise PipelineError(f"Video is too long ({duration:.0f}s). Maximum is {MAX_VIDEO_DURATION:.0f}s.")
 
         on_progress(12, "Checking for embedded subtitles / transcribing…")
-        transcript, transcript_meta = get_local_transcript(
-            raw_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
-            language=options.local_language or LOCAL_TRANSCRIPT_LANGUAGE,
-        )
+        transcript: list[dict[str, Any]] = []
+        transcript_meta: dict[str, Any] = {"engine": "no audio stream" if not has_audio else "unavailable"}
+        if has_audio:
+            try:
+                transcript, transcript_meta = get_local_transcript(
+                    raw_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
+                    language=options.local_language or LOCAL_TRANSCRIPT_LANGUAGE,
+                )
+            except Exception as exc:
+                transcript_meta = {"engine": "ASR unavailable", "error": str(exc)[:240]}
         on_progress(20, "Normalizing uploaded video to H.264/AAC…")
         actual_video_path = Path(ensure_h264_mp4(raw_path))
         title = options.title.strip() or src.stem
@@ -594,19 +736,22 @@ def prepare_upload(
             "id": source_id, "title": title, "thumbnail": None, "duration": duration,
             "uploader": "Local Upload", "view_count": 0, "description": "", "url": None,
         }
-        if len(transcript) < 3:
-            raise PipelineError("Transcript is too short to analyze reliably.")
-        on_progress(30, f"Transcript ready ({transcript_meta.get('engine', 'local transcription')})")
+        if len(transcript) >= 3:
+            on_progress(30, f"Transcript ready ({transcript_meta.get('engine', 'local transcription')})")
+        else:
+            transcript = []
+            on_progress(30, "No usable transcript; continuing with visual-first discovery")
         segments, shot_boundaries = _analyze_candidates(
             workspace=workspace, actual_video_path=actual_video_path,
             transcript=transcript, info=info, source_id=source_id, duration=duration,
             api_key=api_key, options=options, on_progress=on_progress,
+            source_has_audio=has_audio,
         )
         prepared = PreparedJob(
             job_id=job_id, workspace=workspace, actual_video_path=actual_video_path,
             transcript=transcript, caption_transcript=transcript, info=info,
             source_id=source_id, duration=duration, options=options,
-            shot_boundaries=shot_boundaries, segments=segments,
+            shot_boundaries=shot_boundaries, segments=segments, has_audio=has_audio,
         )
         success = True
         return prepared
@@ -665,6 +810,7 @@ def render_prepared(
             transcript_for_render=transcript_for_render,
             shot_boundaries=prepared.shot_boundaries, source_id=prepared.source_id,
             options=options, on_progress=on_progress,
+            source_has_audio=prepared.has_audio, source_duration=prepared.duration,
         )
         if not clips:
             raise PipelineError(
@@ -694,12 +840,26 @@ def create_candidate_preview(prepared: PreparedJob, index: int, segment: Any) ->
         raise PipelineError("Candidate preview boundaries are invalid.")
     preview_dir = prepared.workspace / "candidates" / "previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
-    target = preview_dir / f"candidate_{index:02d}_{int(start * 1000)}_{int(end * 1000)}.mp4"
+    edit_ranges = getattr(segment, "edit_ranges", None) or []
+    ranges_digest = hashlib.sha1(json.dumps(edit_ranges, sort_keys=True).encode("utf-8")).hexdigest()[:8] if edit_ranges else "linear"
+    target = preview_dir / f"candidate_{index:02d}_{int(start * 1000)}_{int(end * 1000)}_{ranges_digest}.mp4"
     if target.exists() and target.stat().st_size > 0:
         return str(target)
+    preview_source = prepared.actual_video_path
+    if edit_ranges:
+        montage_target = preview_dir / f"timeline_{index:02d}_{ranges_digest}.mp4"
+        try:
+            preview_source, _preview_edl = create_timeline_montage(
+                ffmpeg, prepared.actual_video_path, montage_target, edit_ranges,
+                source_duration=prepared.duration, clip_start=start, clip_end=end,
+                has_audio=prepared.has_audio,
+            )
+        except Exception as exc:
+            raise PipelineError(f"Could not assemble timeline preview: {exc}") from exc
+        start, end = 0.0, sum(float(item["end"]) - float(item["start"]) for item in edit_ranges)
     command = [
         ffmpeg, "-y", "-hide_banner", "-v", "error", "-ss", f"{start:.3f}",
-        "-i", str(prepared.actual_video_path), "-t", f"{end - start:.3f}",
+        "-i", str(preview_source), "-t", f"{end - start:.3f}",
         "-vf", "scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(target),

@@ -63,7 +63,9 @@ from .ffmpeg_utils import detect_letterbox_bars, find_ffmpeg, probe_media, run_c
 from .shot_detector import shot_intervals
 from .reframing import CameraState, ReframeMode, estimate_camera_path, classify_content, perceive
 from .observability import log_event
+from .edit_timeline import EditDecisionList
 from .framing import (
+    CameraMotionConfig,
     ClipFramingPlan,
     FramingAction,
     FramingDecision,
@@ -1217,6 +1219,7 @@ def plan_framing_per_shot(
     samples: int = 18,
     crop_rect: tuple[int, int, int, int] | None = None,
     allow_padding: bool = True,
+    reframing_hint: str | None = None,
 ) -> tuple[ClipFramingPlan | None, dict[str, Any]]:
     """Plan framing per shot: each shot gets its own decision and camera path.
 
@@ -1275,6 +1278,18 @@ def plan_framing_per_shot(
         detections_by_time.append((absolute_t, detections))
         prev_frame = frame
 
+    # Gemini's per-clip suggestion is a soft hint to the AUTO planner, not a
+    # strategy override. Actual crop-vs-pad decisions still come from shot
+    # evidence and the framing validator can reject unsafe crops.
+    hint = str(reframing_hint or "").strip().lower()
+    if hint not in {"center", "smooth_face", "dynamic_face", "hybrid"}:
+        hint = "hybrid"
+    motion_presets = {
+        "center": CameraMotionConfig(prediction_horizon=0.25, dead_zone=0.025, max_speed=0.035, max_acceleration=0.012, deceleration_distance=0.08, settle_factor=0.45, max_zoom_speed=0.008),
+        "smooth_face": CameraMotionConfig(prediction_horizon=0.8, dead_zone=0.018, max_speed=0.052, max_acceleration=0.016, deceleration_distance=0.07, settle_factor=0.50, max_zoom_speed=0.012),
+        "dynamic_face": CameraMotionConfig(prediction_horizon=2.0, dead_zone=0.010, max_speed=0.085, max_acceleration=0.030, deceleration_distance=0.06, settle_factor=0.60, max_zoom_speed=0.022),
+        "hybrid": CameraMotionConfig(),
+    }
     plans: list[ShotPlan] = []
     for index, (shot_start, shot_end) in enumerate(windows):
         shot_frames = [
@@ -1292,7 +1307,7 @@ def plan_framing_per_shot(
             shot_frames = [(0.0, nearest[1])] if nearest else [(0.0, [])]
         plans.append(plan_shot(
             index, shot_start - start, shot_end - start, shot_frames, source_ratio,
-            allow_padding=allow_padding,
+            allow_padding=allow_padding, motion_config=motion_presets[hint],
         ))
 
     plan = ClipFramingPlan(
@@ -1303,6 +1318,7 @@ def plan_framing_per_shot(
     telemetry = {
         "source_ratio": round(source_ratio, 4),
         "frames_analyzed": len(detections_by_time),
+        "reframing_hint": hint,
         **plan.summary(),
     }
     return plan, telemetry
@@ -1610,6 +1626,7 @@ class ProcessClipResult:
     duration: float
     jump_cuts_applied: bool
     seconds_removed_by_pacing: float
+    edit_timeline: EditDecisionList | None = None
 
 
 _FACE_CENTRIC_MODES = {
@@ -1649,6 +1666,7 @@ def process_clip(
     target_aspect: tuple[int, int] = TARGET_ASPECT_RATIO,
     platform: str = "tiktok",
     reframing_strategy: str = "smooth_face",
+    reframing_hint: str | None = None,
     shot_boundaries: list[float] | None = None,
     content_type: str | None = None,
     normalize_loudness: bool = True,
@@ -1708,7 +1726,7 @@ def process_clip(
             framing_plan, telemetry = plan_framing_per_shot(
                 input_path, start, end, shot_boundaries=shot_boundaries,
                 samples=FRAMING_DECISION_SAMPLES, crop_rect=crop_rect,
-                allow_padding=ALLOW_PADDING_FALLBACK,
+                allow_padding=ALLOW_PADDING_FALLBACK, reframing_hint=reframing_hint,
             )
             if framing_plan is not None and framing_plan.shots:
                 log_event("framing_plan", **telemetry)
@@ -1813,6 +1831,7 @@ def process_clip(
     # applied to the filter graph *after* cropping/subtitles so libass still
     # burns captions against the original, uncut timeline.
     window_duration = end - start
+    keep_segments: list[tuple[float, float]] = [(0.0, window_duration)]
     seconds_removed_by_pacing = 0.0
     jump_cuts_applied = False
     if tighten_pacing:
@@ -1823,6 +1842,7 @@ def process_clip(
         )
         is_trivial = len(segments) == 1 and abs(segments[0][0]) < 1e-6 and abs(segments[0][1] - window_duration) < 1e-3
         if not is_trivial:
+            keep_segments = list(segments)
             select_expr = build_select_expr(segments)
             if per_shot_graph is not None:
                 post_video_filters.extend([f"select='{select_expr}'", "setpts=N/FRAME_RATE/TB"])
@@ -1879,6 +1899,15 @@ def process_clip(
         if ass_path:
             ass_path.unlink(missing_ok=True)
     if return_details:
+        timeline = EditDecisionList.from_kept_ranges(
+            start, end, keep_segments, source_duration=duration,
+            metadata={
+                "jump_cuts_applied": jump_cuts_applied,
+                "seconds_removed_by_pacing": round(seconds_removed_by_pacing, 2),
+                "reframing_strategy": str(reframing_strategy or "auto").lower(),
+                "reframing_hint": str(reframing_hint or "").lower() or None,
+            },
+        )
         return ProcessClipResult(
             path=str(output_path),
             start_time=start,
@@ -1886,6 +1915,7 @@ def process_clip(
             duration=float(out_meta["duration"]),
             jump_cuts_applied=jump_cuts_applied,
             seconds_removed_by_pacing=round(seconds_removed_by_pacing, 2),
+            edit_timeline=timeline,
         )
     return str(output_path)
 

@@ -185,5 +185,29 @@ class TestRoutingIsWiredIntoProcessClip(unittest.TestCase):
         editorial_mock.assert_not_called()
 
 
+    def test_auto_process_clip_invokes_per_shot_planner_with_gemini_hint(self):
+        import modules.video_processor as vp
+        from types import SimpleNamespace
+        metadata = {"width": 1920, "height": 1080, "has_audio": True, "duration": 20.0}
+        with patch.object(vp, "find_ffmpeg", return_value="/usr/bin/ffmpeg"), \
+             patch.object(vp, "validate_media_file", return_value=metadata), \
+             patch.object(vp, "refine_audio_boundaries", return_value=(0.0, 15.0, {})), \
+             patch.object(vp, "detect_letterbox_bars", return_value=None), \
+             patch.object(vp, "ENABLE_FRAMING_DECISION", True), \
+             patch.object(vp, "plan_framing_per_shot", return_value=(None, {"reframing_hint": "dynamic_face"})) as planner_mock, \
+             patch.object(vp, "estimate_content_aware_camera_track", return_value=([], (0.5, 0.5, 1.0), "gaming", 0.9, 1)), \
+             patch.object(vp, "_video_filter", return_value="null"), \
+             patch.object(vp, "run_command", return_value=SimpleNamespace(returncode=0, stderr="", stdout="")):
+            result = vp.process_clip(
+                "in.mp4", "out.mp4", 0.0, 15.0, transcript=None, add_captions=False,
+                platform="tiktok", reframing_strategy="auto", reframing_hint="dynamic_face",
+                content_type="gaming", normalize_loudness=False, return_details=True,
+            )
+        planner_mock.assert_called_once()
+        self.assertEqual(planner_mock.call_args.kwargs["reframing_hint"], "dynamic_face")
+        self.assertIsNotNone(result.edit_timeline)
+        self.assertEqual(result.edit_timeline.output_duration, 15.0)
+
+
 if __name__ == "__main__":
     unittest.main()

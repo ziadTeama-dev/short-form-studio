@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import uuid
 import csv
+import hashlib
 import io
 import json
 import zipfile
@@ -38,15 +39,46 @@ from modules.pipeline import (
     PipelineError, PipelineOptions, PreparedJob, create_candidate_preview,
     prepare_upload, prepare_youtube, render_prepared,
 )
-from modules.workspace import remove_workspace
-from modules.transcript_edits import apply_cue_text_corrections, cues_for_interval
+from modules.project_store import ProjectStore
+from modules.workspace import create_workspace, remove_workspace
+from modules.transcript_edits import (
+    apply_cue_text_corrections,
+    cues_for_interval,
+    cues_overlapping_ranges,
+    group_transcript_cues,
+    subtract_intervals_from_ranges,
+)
+from modules.waveform import WaveformError, extract_waveform_envelope
+from modules.timeline_component import accept_component_ranges, multitrack_timeline, register_streamlit_media_url
 from modules.candidate_review import filter_sort_review_candidates
+from modules.timeline_editor import (
+    default_ranges, delete_piece, is_default_ranges, move_piece, serializable_ranges,
+    split_piece, trim_piece, validate_ranges,
+)
+
+
+PROJECT_STORE = ProjectStore()
+
+
+@st.cache_data(show_spinner=False, ttl=900, max_entries=24)
+def _cached_waveform(source_path: str, source_mtime_ns: int, start_time: float, end_time: float):
+    """Cache bounded waveform envelopes by source version and selected interval."""
+    # source_mtime_ns intentionally participates in Streamlit's cache key so a
+    # replaced local source does not display stale waveform samples.
+    _ = source_mtime_ns
+    return extract_waveform_envelope(source_path, start_time, end_time)
+
+
+def _restore_project_draft(project_id: str) -> tuple[PreparedJob, dict]:
+    """Rehydrate a saved draft and its export metadata in a fresh job workspace."""
+    prepared, project = PROJECT_STORE.restore_prepared(project_id, workspace_root=TEMP_DIR)
+    return prepared, project
 
 
 def _remove_result_files(results: list[dict]) -> None:
     """Delete only artifacts referenced by this Streamlit session's results."""
     for item in results:
-        for key in ("path", "srt_path", "vtt_path", "thumbnail_path"):
+        for key in ("path", "srt_path", "vtt_path", "thumbnail_path", "edit_timeline_path"):
             value = item.get(key)
             if not value:
                 continue
@@ -58,10 +90,12 @@ def _remove_result_files(results: list[dict]) -> None:
                 continue
 
 
-def _editable_segment(segment, start: float, end: float, transcript_override=None):
+def _editable_segment(segment, start: float, end: float, transcript_override=None, edit_ranges=None):
     updates = {"start_time": float(start), "end_time": float(end)}
     if transcript_override is not None:
         updates["transcript_override"] = [dict(cue) for cue in transcript_override]
+    if edit_ranges is not None:
+        updates["edit_ranges"] = serializable_ranges(edit_ranges)
     if hasattr(segment, "model_copy"):
         return segment.model_copy(update=updates)
     import copy
@@ -70,7 +104,25 @@ def _editable_segment(segment, start: float, end: float, transcript_override=Non
     updated.end_time = float(end)
     if transcript_override is not None:
         updated.transcript_override = [dict(cue) for cue in transcript_override]
+    if edit_ranges is not None:
+        updated.edit_ranges = serializable_ranges(edit_ranges)
     return updated
+
+
+def _commit_timeline_ranges(ranges_key: str, history_prefix: str, new_ranges) -> None:
+    """Commit one non-destructive edit and push the previous state onto undo."""
+    import copy
+    undo_key = f"{history_prefix}_undo"
+    redo_key = f"{history_prefix}_redo"
+    undo_history = list(st.session_state.get(undo_key, []))
+    undo_history.append(copy.deepcopy(st.session_state.get(ranges_key, [])))
+    st.session_state[undo_key] = undo_history[-50:]
+    st.session_state[redo_key] = []
+    st.session_state[ranges_key] = serializable_ranges(new_ranges)
+    revision_key = f"{history_prefix}_revision"
+    st.session_state[revision_key] = int(st.session_state.get(revision_key, 0)) + 1
+    # Widget state is reset at the top of the next rerun, before those widgets
+    # are instantiated again (Streamlit disallows changing instantiated widgets).
 
 
 def _results_to_ui(result):
@@ -85,6 +137,7 @@ def _results_to_ui(result):
             "srt_path": clip.srt_path,
             "vtt_path": clip.vtt_path,
             "thumbnail_path": clip.thumbnail_path,
+            "edit_timeline_path": clip.edit_timeline_path,
             "jump_cuts_applied": clip.jump_cuts_applied,
             "seconds_removed_by_pacing": clip.seconds_removed_by_pacing,
             "shot_count": max(1, len([b for b in result.shot_boundaries if segment.start_time <= b <= segment.end_time]) - 1),
@@ -190,6 +243,14 @@ with st.sidebar:
         help="Auto lets Gemini choose per clip. Manual modes override the AI choice for every rendered clip.",
     )
     with st.expander("Audio & extras (v28)", expanded=False):
+        audio_event_analysis_enabled = st.checkbox(
+            "Use local audio-event signals for discovery", value=True,
+            help="Adds a cached, CPU-first pass for timestamped energy spikes, energy drops, and sustained near-silence. These are acoustic heuristics only—not automatic laughter, cheering, or emotion detection. Turn off to skip the extra audio pass.",
+        )
+        visual_motion_analysis_enabled = st.checkbox(
+            "Analyze sparse visual motion (experimental)", value=False,
+            help="Decodes sparse 1 FPS grayscale frames at 160×90 and measures optical-flow changes. This is only a motion-intensity heuristic, not action/reaction understanding, and adds CPU time. Off by default.",
+        )
         normalize_loudness = st.checkbox(
             "Normalize loudness", value=NORMALIZE_LOUDNESS_BY_DEFAULT,
             help="Levels each clip to a consistent streaming loudness target (-14 LUFS) so quiet and loud "
@@ -225,6 +286,78 @@ with st.sidebar:
         for key in ("results", "video_info", "video_id", "platform", "shot_boundaries"):
             st.session_state.pop(key, None)
         st.rerun()
+
+    st.divider()
+    st.subheader("📁 Saved projects")
+    try:
+        saved_projects = PROJECT_STORE.list_projects(limit=15)
+    except Exception as store_exc:
+        saved_projects = []
+        st.warning(f"Project history is unavailable: {store_exc}")
+    if saved_projects:
+        project_by_id = {item["id"]: item for item in saved_projects}
+        active_project_id = getattr(st.session_state.get("prepared_job"), "project_id", None)
+        default_index = next((i for i, item in enumerate(saved_projects) if item["id"] == active_project_id), 0)
+        selected_project_id = st.selectbox(
+            "Open or resume",
+            options=[item["id"] for item in saved_projects],
+            index=default_index,
+            format_func=lambda pid: (
+                f"{project_by_id[pid]['name']} · {project_by_id[pid]['status']} · "
+                f"{project_by_id[pid]['candidate_count']} candidates"
+            ),
+            key="saved_project_selector",
+        )
+        selected_project = project_by_id[selected_project_id]
+        st.caption(
+            f"Updated: {selected_project['updated_at'][:19].replace('T', ' ')} · "
+            f"{selected_project['artifact_count']} saved export files"
+        )
+        if st.button("Open / resume selected project", use_container_width=True, key="resume_saved_project"):
+            try:
+                old_draft_to_close = st.session_state.get("prepared_job")
+                if old_draft_to_close is not None:
+                    remove_workspace(old_draft_to_close.workspace)
+                restored, saved_data = _restore_project_draft(selected_project_id)
+                st.session_state.prepared_job = restored
+                st.session_state.active_project_id = selected_project_id
+                st.session_state.video_info = restored.info
+                st.session_state.video_id = restored.source_id
+                st.session_state.platform = restored.options.platform
+                st.session_state.shot_boundaries = restored.shot_boundaries
+                st.session_state.creator_brief = dict(restored.options.creator_brief or {})
+                st.session_state.saved_project_artifacts = saved_data.get("artifacts", [])
+                st.session_state.candidate_preview_errors = {}
+                PROJECT_STORE.set_status(selected_project_id, "review_pending")
+                st.rerun()
+            except Exception as restore_exc:
+                st.error(f"Could not resume this project: {restore_exc}")
+        confirm_delete = st.checkbox(
+            "Confirm deletion of saved project and its private source copy",
+            value=False,
+            key="confirm_delete_saved_project",
+        )
+        if st.button(
+            "Delete saved project",
+            use_container_width=True,
+            disabled=not confirm_delete,
+            key="delete_saved_project",
+        ):
+            try:
+                open_draft = st.session_state.get("prepared_job")
+                if open_draft is not None and getattr(open_draft, "project_id", None) == selected_project_id:
+                    remove_workspace(open_draft.workspace)
+                    st.session_state.pop("prepared_job", None)
+                PROJECT_STORE.delete_project(selected_project_id)
+                st.session_state.pop("saved_project_selector", None)
+                st.session_state.pop("confirm_delete_saved_project", None)
+                st.session_state.pop("saved_project_artifacts", None)
+                st.success("Saved project and its private source copy deleted. Existing rendered exports in output/ were not deleted.")
+                st.rerun()
+            except Exception as delete_exc:
+                st.error(f"Could not delete saved project: {delete_exc}")
+    else:
+        st.caption("Analyzed projects are saved here so you can close and resume editing later.")
 
 with st.expander("🎯 Optional creator brief — guide which moments the AI looks for", expanded=False):
     brief_col1, brief_col2 = st.columns(2)
@@ -315,6 +448,8 @@ if run:
         normalize_loudness=normalize_loudness,
         tighten_pacing=tighten_pacing,
         clean_audio=clean_audio,
+        audio_event_analysis_enabled=audio_event_analysis_enabled,
+        visual_motion_analysis_enabled=visual_motion_analysis_enabled,
         export_subtitles=export_subtitles,
         export_thumbnail=export_thumbnail,
         local_language=local_language,
@@ -355,6 +490,18 @@ if run:
             staged_upload.write_bytes(uploaded_file.getbuffer())
             status.info("Validating upload, transcribing, and analyzing candidate moments…")
             prepared = prepare_upload(staged_upload, api_key, options, on_progress=on_progress)
+        try:
+            prepared.project_id = PROJECT_STORE.save_prepared(prepared)
+            PROJECT_STORE.set_status(prepared.project_id, "review_pending")
+            st.session_state.active_project_id = prepared.project_id
+            st.session_state.saved_project_artifacts = []
+        except Exception as persist_exc:
+            prepared.project_id = None
+            st.warning(
+                "Analysis succeeded, but the project could not be saved for restart/resume. "
+                f"The current session can still be used. Persistence error: {persist_exc}"
+            )
+            log_event("project_persistence_failed", error=str(persist_exc)[:400])
         st.session_state.prepared_job = prepared
         st.session_state.creator_brief = dict(prepared.options.creator_brief or {})
         st.session_state.video_info = prepared.info
@@ -362,7 +509,10 @@ if run:
         st.session_state.platform = prepared.options.platform
         st.session_state.shot_boundaries = prepared.shot_boundaries
         st.session_state.candidate_preview_errors = {}
-        status.success(f"Analysis complete. Review {len(prepared.segments)} candidate moments below before rendering.")
+        status.success(
+            f"Analysis complete. Review {len(prepared.segments)} candidate moments below before rendering."
+            + (" Project saved locally for later resume." if prepared.project_id else "")
+        )
         progress.progress(100, text="Candidates ready for review")
     except Exception as exc:
         status.empty()
@@ -389,6 +539,12 @@ if draft is not None and not draft._consumed:
     )
     st.caption("Editorial Potential and retention curves are uncalibrated model estimates, not probabilities or measured channel performance. Compare these as review aids, not ground truth.")
     selected_segments = []
+    review_state_rows = []
+    try:
+        saved_candidate_states = PROJECT_STORE.candidate_states(draft.project_id) if draft.project_id else {}
+    except Exception as state_exc:
+        saved_candidate_states = {}
+        st.warning(f"Saved review decisions could not be loaded; in-session edits still work: {state_exc}")
     draft_review_valid = True
     show_previews = st.checkbox("Generate candidate preview videos (uses extra processing time)", value=False, key=f"preview_toggle_{draft.job_id}")
     filter_cols = st.columns([1.2, 1.0, 1.0, 1.2])
@@ -439,10 +595,37 @@ if draft is not None and not draft._consumed:
                 f"Source candidate ID: {getattr(segment, 'source_candidate_id', 0) or 'unverified'} · "
                 f"Clip interval: {format_duration(segment.start_time)} → {format_duration(segment.end_time)} · "
                 f"Story completeness: {segment.story_completeness_score}/100 · "
+                f"Decision: {getattr(segment, 'editorial_decision', 'KEEP')} · "
                 f"{'complete-story estimate' if segment.story_complete else 'AI flagged as possibly incomplete'}"
             )
+            if getattr(segment, "editorial_decision", "KEEP") == "REVIEW":
+                st.warning("This clip needs human review; verify story context and visual evidence before export.")
+            integrity_decision = getattr(segment, "story_integrity_decision", "REVIEW")
+            integrity_issues = getattr(segment, "story_integrity_issues", []) or []
+            repair_actions = getattr(segment, "boundary_repair_actions", []) or []
+            original_start = getattr(segment, "original_start_time", None)
+            original_end = getattr(segment, "original_end_time", None)
+            with st.expander("Story integrity & automatic boundary repairs", expanded=bool(integrity_issues or repair_actions)):
+                st.caption(f"Deterministic boundary-check result: {integrity_decision}. Semantic completeness remains an AI estimate, not a human-verified fact.")
+                if integrity_issues:
+                    st.warning("Review flags: " + "; ".join(str(value).replace("_", " ") for value in integrity_issues))
+                else:
+                    st.caption("No deterministic boundary warnings were raised from the available evidence.")
+                if repair_actions:
+                    st.markdown("**Automatic repairs applied**")
+                    for action in repair_actions:
+                        st.write(f"- {action}")
+                if original_start is not None and original_end is not None:
+                    st.caption(f"Original AI boundaries: {float(original_start):.2f}s → {float(original_end):.2f}s. Current boundaries can be edited below.")
+                    if st.button("Restore original AI boundaries", key=f"{key_base}_restore_original"):
+                        st.session_state[f"{key_base}_start"] = float(original_start)
+                        st.session_state[f"{key_base}_end"] = float(original_end)
+                        st.rerun()
             edit_cols = st.columns([1, 1, 1, 1])
-            included = edit_cols[0].checkbox("Include", value=True, key=f"{key_base}_include")
+            saved_state = saved_candidate_states.get(idx, {})
+            included = edit_cols[0].checkbox(
+                "Include", value=bool(saved_state.get("included", True)), key=f"{key_base}_include"
+            )
             start_value = edit_cols[1].number_input(
                 "Start (seconds)", min_value=0.0, max_value=float(draft.duration),
                 value=float(segment.start_time), step=0.25, key=f"{key_base}_start",
@@ -452,15 +635,182 @@ if draft is not None and not draft._consumed:
                 value=float(segment.end_time), step=0.25, key=f"{key_base}_end",
             )
             edit_cols[3].metric("Duration", f"{max(0, end_value - start_value):.1f}s")
+
+            # Timeline pieces keep original source timestamps and are assembled
+            # into one export at render time. The original source is never modified.
+            timeline_ui_start = min(float(start_value), float(end_value))
+            timeline_ui_end = max(float(start_value), float(end_value))
+            if timeline_ui_end - timeline_ui_start < 0.25:
+                timeline_ui_end = min(float(draft.duration), timeline_ui_start + 0.25)
+                if timeline_ui_end - timeline_ui_start < 0.25:
+                    timeline_ui_start = max(0.0, timeline_ui_end - 0.25)
+            history_prefix = f"{key_base}_timeline"
+            ranges_key = f"{history_prefix}_ranges"
+            bounds_key = f"{history_prefix}_bounds"
+            outer_bounds = (round(float(timeline_ui_start), 3), round(float(timeline_ui_end), 3))
+            if st.session_state.get(bounds_key) != outer_bounds or ranges_key not in st.session_state:
+                restored_ranges = saved_state.get("edit_ranges") or getattr(segment, "edit_ranges", None) or []
+                try:
+                    if restored_ranges:
+                        initial_ranges = validate_ranges(
+                            restored_ranges, timeline_ui_start, timeline_ui_end, min_total_seconds=0.01,
+                        )
+                    else:
+                        initial_ranges = default_ranges(timeline_ui_start, timeline_ui_end)
+                except (TypeError, ValueError, IndexError):
+                    initial_ranges = default_ranges(timeline_ui_start, timeline_ui_end)
+                st.session_state[ranges_key] = initial_ranges
+                st.session_state[bounds_key] = outer_bounds
+                st.session_state[f"{history_prefix}_undo"] = []
+                st.session_state[f"{history_prefix}_redo"] = []
+                st.session_state[f"{history_prefix}_revision"] = int(st.session_state.get(f"{history_prefix}_revision", 0)) + 1
+
+            with st.expander("🧭 Multi-segment timeline editor", expanded=bool(st.session_state.get(ranges_key) and len(st.session_state[ranges_key]) > 1)):
+                st.caption(
+                    "Split, trim, remove, and reorder source intervals without changing the original video. "
+                    "Pieces are concatenated into one output; Arabic/English captions are remapped through the edit timeline."
+                )
+                revision_key = f"{history_prefix}_revision"
+                seen_revision_key = f"{history_prefix}_widgets_revision"
+                if st.session_state.get(seen_revision_key) != st.session_state.get(revision_key, 0):
+                    for suffix in ("trim_start", "trim_end", "split_at", "active_piece", "last_active_piece"):
+                        st.session_state.pop(f"{history_prefix}_{suffix}", None)
+                    st.session_state[seen_revision_key] = st.session_state.get(revision_key, 0)
+                try:
+                    timeline_ranges = validate_ranges(
+                        st.session_state[ranges_key], timeline_ui_start, timeline_ui_end, min_total_seconds=0.01,
+                    )
+                except (TypeError, ValueError, IndexError) as timeline_exc:
+                    st.warning(f"Saved timeline needs repair: {timeline_exc}. Resetting to the full candidate interval.")
+                    timeline_ranges = default_ranges(timeline_ui_start, timeline_ui_end)
+                    st.session_state[ranges_key] = timeline_ranges
+
+                st.markdown("**Output order**")
+                st.caption("  →  ".join(
+                    f"{i + 1}. {float(item['start']):.2f}–{float(item['end']):.2f}s"
+                    for i, item in enumerate(timeline_ranges)
+                ))
+                source_order = [float(item["start"]) for item in timeline_ranges]
+                if any(a > b for a, b in zip(source_order, source_order[1:])):
+                    st.warning("This output order differs from the source chronology. Preview carefully to ensure the story remains understandable and not misleading.")
+                retained_seconds = sum(float(item["end"]) - float(item["start"]) for item in timeline_ranges)
+                st.caption(f"Retained material: {retained_seconds:.2f}s · pieces: {len(timeline_ranges)} · export requires 8–90 seconds before final pacing.")
+
+                active_piece = st.selectbox(
+                    "Piece to edit",
+                    options=list(range(len(timeline_ranges))),
+                    format_func=lambda value: (
+                        f"Piece {value + 1}: {timeline_ranges[value]['start']:.2f}–{timeline_ranges[value]['end']:.2f}s"
+                    ),
+                    key=f"{history_prefix}_active_piece",
+                )
+                piece_start = float(timeline_ranges[active_piece]["start"])
+                piece_end = float(timeline_ranges[active_piece]["end"])
+                if st.session_state.get(f"{history_prefix}_last_active_piece") != active_piece:
+                    st.session_state[f"{history_prefix}_last_active_piece"] = active_piece
+                    st.session_state[f"{history_prefix}_trim_start"] = piece_start
+                    st.session_state[f"{history_prefix}_trim_end"] = piece_end
+                    st.session_state[f"{history_prefix}_split_at"] = (piece_start + piece_end) / 2
+                trim_cols = st.columns(2)
+                trim_start = trim_cols[0].number_input(
+                    "Piece start (source seconds)", min_value=float(timeline_ui_start), max_value=float(timeline_ui_end),
+                    value=piece_start, step=0.1, key=f"{history_prefix}_trim_start",
+                )
+                trim_end = trim_cols[1].number_input(
+                    "Piece end (source seconds)", min_value=float(timeline_ui_start), max_value=float(timeline_ui_end),
+                    value=piece_end, step=0.1, key=f"{history_prefix}_trim_end",
+                )
+                split_at = st.number_input(
+                    "Split at source second", min_value=float(timeline_ui_start), max_value=float(timeline_ui_end),
+                    value=float((piece_start + piece_end) / 2), step=0.1, key=f"{history_prefix}_split_at",
+                )
+                tool_cols = st.columns(4)
+                if tool_cols[0].button("Apply trim", key=f"{history_prefix}_apply_trim"):
+                    try:
+                        updated = trim_piece(timeline_ranges, active_piece, trim_start, trim_end, timeline_ui_start, timeline_ui_end)
+                        _commit_timeline_ranges(ranges_key, history_prefix, updated)
+                        st.rerun()
+                    except (ValueError, IndexError) as timeline_exc:
+                        st.error(str(timeline_exc))
+                if tool_cols[1].button("Split piece", key=f"{history_prefix}_split"):
+                    try:
+                        updated = split_piece(timeline_ranges, active_piece, split_at)
+                        _commit_timeline_ranges(ranges_key, history_prefix, updated)
+                        st.rerun()
+                    except (ValueError, IndexError) as timeline_exc:
+                        st.error(str(timeline_exc))
+                if tool_cols[2].button("Remove piece", key=f"{history_prefix}_delete"):
+                    try:
+                        updated = delete_piece(timeline_ranges, active_piece, timeline_ui_start, timeline_ui_end)
+                        _commit_timeline_ranges(ranges_key, history_prefix, updated)
+                        st.rerun()
+                    except (ValueError, IndexError) as timeline_exc:
+                        st.error(str(timeline_exc))
+                if tool_cols[3].button("Move later", key=f"{history_prefix}_move_down", disabled=active_piece >= len(timeline_ranges) - 1):
+                    updated = move_piece(timeline_ranges, active_piece, 1)
+                    _commit_timeline_ranges(ranges_key, history_prefix, updated)
+                    st.rerun()
+                history_cols = st.columns(4)
+                if history_cols[0].button("Move earlier", key=f"{history_prefix}_move_up", disabled=active_piece <= 0):
+                    updated = move_piece(timeline_ranges, active_piece, -1)
+                    _commit_timeline_ranges(ranges_key, history_prefix, updated)
+                    st.rerun()
+                undo_key = f"{history_prefix}_undo"
+                redo_key = f"{history_prefix}_redo"
+                if history_cols[1].button("Undo", key=f"{history_prefix}_undo_button", disabled=not st.session_state.get(undo_key)):
+                    import copy
+                    previous = list(st.session_state.get(undo_key, []))
+                    current = copy.deepcopy(timeline_ranges)
+                    st.session_state[redo_key] = [*st.session_state.get(redo_key, []), current][-50:]
+                    st.session_state[ranges_key] = previous.pop()
+                    st.session_state[undo_key] = previous
+                    revision_key = f"{history_prefix}_revision"
+                    st.session_state[revision_key] = int(st.session_state.get(revision_key, 0)) + 1
+                    st.rerun()
+                if history_cols[2].button("Redo", key=f"{history_prefix}_redo_button", disabled=not st.session_state.get(redo_key)):
+                    import copy
+                    following = list(st.session_state.get(redo_key, []))
+                    current = copy.deepcopy(timeline_ranges)
+                    st.session_state[undo_key] = [*st.session_state.get(undo_key, []), current][-50:]
+                    st.session_state[ranges_key] = following.pop()
+                    st.session_state[redo_key] = following
+                    revision_key = f"{history_prefix}_revision"
+                    st.session_state[revision_key] = int(st.session_state.get(revision_key, 0)) + 1
+                    st.rerun()
+                if history_cols[3].button("Reset to full clip", key=f"{history_prefix}_reset"):
+                    _commit_timeline_ranges(ranges_key, history_prefix, default_ranges(timeline_ui_start, timeline_ui_end))
+                    st.rerun()
+
+            try:
+                timeline_ranges = validate_ranges(
+                    st.session_state[ranges_key], timeline_ui_start, timeline_ui_end, min_total_seconds=0.01,
+                )
+                edit_ranges_to_render = [] if is_default_ranges(timeline_ranges, start_value, end_value) else timeline_ranges
+                if sum(float(item["end"]) - float(item["start"]) for item in timeline_ranges) < 8.0:
+                    st.warning("The current timeline retains less than 8 seconds. Add/restore material before rendering this candidate.")
+                    if included:
+                        draft_review_valid = False
+            except (TypeError, ValueError, IndexError) as timeline_exc:
+                st.warning(f"Timeline is invalid: {timeline_exc}")
+                edit_ranges_to_render = []
+                if included:
+                    draft_review_valid = False
+            if end_value <= start_value:
+                edit_ranges_to_render = []
+
+            transcript_override = getattr(segment, "transcript_override", None)
             if end_value <= start_value:
                 st.warning("End must be later than start; this candidate will not render until corrected.")
                 if included:
                     draft_review_valid = False
-                edited_segment = _editable_segment(segment, start_value, end_value)
+                edited_segment = _editable_segment(segment, start_value, end_value, edit_ranges=edit_ranges_to_render)
             else:
-                edited_segment = _editable_segment(segment, start_value, end_value)
+                edited_segment = _editable_segment(segment, start_value, end_value, edit_ranges=edit_ranges_to_render)
                 preview_path = None
-                preview_key = f"{key_base}_preview_path_{int(start_value * 1000)}_{int(end_value * 1000)}"
+                timeline_preview_sig = hashlib.sha1(
+                    json.dumps(edit_ranges_to_render, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:8]
+                preview_key = f"{key_base}_preview_path_{int(start_value * 1000)}_{int(end_value * 1000)}_{timeline_preview_sig}"
                 if show_previews:
                     cached_preview = st.session_state.get(preview_key)
                     if cached_preview and Path(cached_preview).is_file():
@@ -475,17 +825,207 @@ if draft is not None and not draft._consumed:
                         st.video(preview_path)
                 transcript_source = draft.caption_transcript or draft.transcript
                 candidate_cues = cues_for_interval(transcript_source, start_value, end_value)
-                transcript_override = None
-                with st.expander("Transcript & caption word corrections", expanded=False):
+                with st.expander("Waveform & caption track", expanded=False):
+                    st.caption(
+                        "The waveform is a relative audio-energy visualization only. It does not identify speech, emotion, or meaning. "
+                        "The caption track below uses source timestamps and marks cues omitted by the current timeline."
+                    )
+                    waveform_rows = []
+                    try:
+                        source_stat = Path(draft.actual_video_path).stat()
+                        if not draft.has_audio:
+                            st.info("This source has no audio stream. The caption track is available, but a waveform cannot be shown.")
+                        else:
+                            waveform_rows = _cached_waveform(
+                                str(Path(draft.actual_video_path).resolve()),
+                                int(source_stat.st_mtime_ns),
+                                round(float(start_value), 3),
+                                round(float(end_value), 3),
+                            )
+                            if waveform_rows:
+                                st.line_chart(waveform_rows, x="source_time", y="relative_rms")
+                                st.caption(f"{len(waveform_rows)} waveform bins · source {format_duration(start_value)}–{format_duration(end_value)}")
+                            else:
+                                st.info("No waveform samples were available for this interval.")
+                    except (OSError, WaveformError, ValueError) as waveform_exc:
+                        st.warning(f"Waveform preview unavailable: {waveform_exc}")
+
+                    st.markdown("**Interactive multitrack editor**")
+                    st.caption(
+                        "Drag a kept segment edge to trim it, drag the segment body to shift it within a free source-time gap, "
+                        "or drag a block in Output order to reorder retained pieces. Edits remain source-relative and are saved through the normal timeline history."
+                    )
+                    # The preview is a low-resolution proxy built only when asked (or
+                    # reused from the ordinary candidate preview). Its ordered piece
+                    # durations mirror the timeline, allowing browser-side playback
+                    # to map output time back to immutable source time without reruns.
+                    timeline_preview_signature = hashlib.sha1(
+                        json.dumps({
+                            "bounds": [round(float(timeline_ui_start), 4), round(float(timeline_ui_end), 4)],
+                            "ranges": timeline_ranges,
+                        }, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:12]
+                    sync_preview_path_key = f"{history_prefix}_sync_preview_path"
+                    sync_preview_sig_key = f"{history_prefix}_sync_preview_signature"
+                    if st.session_state.get(sync_preview_sig_key) != timeline_preview_signature:
+                        st.session_state.pop(sync_preview_path_key, None)
+                        st.session_state[sync_preview_sig_key] = timeline_preview_signature
+                    # Reuse a preview already generated by the standard preview toggle.
+                    if preview_path and Path(preview_path).is_file():
+                        st.session_state.setdefault(sync_preview_path_key, preview_path)
+                    preview_button_cols = st.columns([1, 2])
+                    if preview_button_cols[0].button(
+                        "Build synchronized preview",
+                        key=f"{history_prefix}_build_sync_preview_{timeline_preview_signature}",
+                        help="Create a low-resolution playback proxy for this exact edit order.",
+                    ):
+                        try:
+                            with st.spinner("Building synchronized timeline preview…"):
+                                preview_segment = _editable_segment(
+                                    segment, float(start_value), float(end_value), edit_ranges=edit_ranges_to_render,
+                                )
+                                built_preview = create_candidate_preview(draft, idx, preview_segment)
+                            st.session_state[sync_preview_path_key] = built_preview
+                            st.session_state[sync_preview_sig_key] = timeline_preview_signature
+                            st.rerun()
+                        except Exception as preview_exc:
+                            st.warning(f"Synchronized preview could not be built: {preview_exc}")
+                    sync_preview_path = st.session_state.get(sync_preview_path_key)
+                    if sync_preview_path and Path(sync_preview_path).is_file():
+                        sync_preview_url = register_streamlit_media_url(
+                            sync_preview_path,
+                            coordinates=f"shortform-timeline-preview:{history_prefix}:{timeline_preview_signature}",
+                            mimetype="video/mp4",
+                        )
+                        if not sync_preview_url:
+                            preview_button_cols[1].caption(
+                                "Preview file is ready, but the local Streamlit media URL is unavailable in this runtime. "
+                                "The rest of the editor remains usable."
+                            )
+                    else:
+                        sync_preview_url = None
+                        preview_button_cols[1].caption(
+                            "Build a preview to enable synchronized playback and click-to-seek on the timeline."
+                        )
+                    try:
+                        component_value = multitrack_timeline(
+                            ranges=timeline_ranges,
+                            clip_start=float(timeline_ui_start),
+                            clip_end=float(timeline_ui_end),
+                            waveform=waveform_rows,
+                            captions=candidate_cues,
+                            revision=int(st.session_state.get(revision_key, 0)),
+                            preview_url=sync_preview_url,
+                            preview_signature=timeline_preview_signature,
+                            key=f"{history_prefix}_multitrack_component",
+                        )
+                        accepted_ranges = accept_component_ranges(
+                            component_value,
+                            current_revision=int(st.session_state.get(revision_key, 0)),
+                            current_ranges=timeline_ranges,
+                            clip_start=float(timeline_ui_start),
+                            clip_end=float(timeline_ui_end),
+                        )
+                        if accepted_ranges is not None:
+                            _commit_timeline_ranges(ranges_key, history_prefix, accepted_ranges)
+                            action = str(component_value.get("action", "edit")) if isinstance(component_value, dict) else "edit"
+                            log_event(
+                                "visual_timeline_edit", candidate_index=idx, action=action,
+                                pieces_before=len(timeline_ranges), pieces_after=len(accepted_ranges),
+                            )
+                            st.rerun()
+                    except Exception as component_exc:
+                        st.warning(f"Interactive timeline unavailable; numeric timeline controls remain usable. {component_exc}")
+
+                    retained_cue_rows = []
+                    for cue in candidate_cues:
+                        try:
+                            cue_start = float(cue.get("start", 0.0))
+                            cue_end = cue_start + max(0.0, float(cue.get("duration", 0.0)))
+                        except (TypeError, ValueError):
+                            continue
+                        retained = any(
+                            cue_end > float(piece["start"]) and cue_start < float(piece["end"])
+                            for piece in timeline_ranges
+                        )
+                        retained_cue_rows.append({
+                            "Source start": format_duration(cue_start),
+                            "Source end": format_duration(cue_end),
+                            "Timeline": "Kept" if retained else "Removed",
+                            "Caption cue": str(cue.get("text", "") or ""),
+                        })
+                    if retained_cue_rows:
+                        st.dataframe(retained_cue_rows, hide_index=True, use_container_width=True, height=240)
+                    else:
+                        st.info("No timed captions overlap the selected candidate interval.")
+
+                with st.expander("Transcript editing: correct words or remove phrases", expanded=False):
                     if not candidate_cues:
                         st.info("No transcript cues overlap this interval; caption text editing is unavailable here.")
                     else:
+                        # Phrase removal is a real non-destructive edit: selected
+                        # source intervals are subtracted from the current EDL,
+                        # removing both picture and audio during the next render.
+                        active_cues = cues_overlapping_ranges(candidate_cues, timeline_ranges)
+                        phrase_groups = group_transcript_cues(active_cues)
+                        range_fingerprint = hashlib.sha1(
+                            json.dumps(timeline_ranges, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                        ).hexdigest()[:8]
+                        phrase_labels: list[str] = []
+                        phrase_by_label: dict[str, dict] = {}
+                        for phrase_index, phrase in enumerate(phrase_groups, start=1):
+                            snippet = " ".join(str(phrase.get("text", "")).split())
+                            if len(snippet) > 92:
+                                snippet = snippet[:89].rstrip() + "…"
+                            label = (
+                                f"{phrase_index:02d} · {format_duration(phrase['start'])}–"
+                                f"{format_duration(phrase['end'])} · {snippet}"
+                            )
+                            phrase_labels.append(label)
+                            phrase_by_label[label] = phrase
+
+                        st.markdown("**Remove words or phrases from the actual video and audio**")
+                        st.caption(
+                            "Select one or more timed phrases. The editor cuts the source intervals, with a small safety pad, "
+                            "from the current timeline. Use the timeline Undo button or Reset to full clip to restore them. "
+                            "Short leftovers under 0.25 seconds are discarded to avoid tiny fragments."
+                        )
+                        if phrase_labels:
+                            selected_phrase_labels = st.multiselect(
+                                "Phrases to remove",
+                                options=phrase_labels,
+                                key=f"{key_base}_phrase_remove_{range_fingerprint}",
+                                placeholder="Choose the phrase(s) to remove…",
+                            )
+                            if st.button(
+                                "Cut selected phrase(s) from video + audio",
+                                key=f"{key_base}_apply_phrase_remove_{range_fingerprint}",
+                                disabled=not selected_phrase_labels,
+                            ):
+                                try:
+                                    cut_ranges = [
+                                        (float(phrase_by_label[label]["start"]), float(phrase_by_label[label]["end"]))
+                                        for label in selected_phrase_labels
+                                    ]
+                                    updated_ranges = subtract_intervals_from_ranges(timeline_ranges, cut_ranges)
+                                    _commit_timeline_ranges(ranges_key, history_prefix, updated_ranges)
+                                    log_event(
+                                        "transcript_phrase_cut", candidate_index=idx,
+                                        phrase_count=len(cut_ranges), pieces_before=len(timeline_ranges),
+                                        pieces_after=len(updated_ranges),
+                                    )
+                                    st.rerun()
+                                except (ValueError, TypeError, KeyError) as cut_exc:
+                                    st.error(f"Phrase removal was not applied: {cut_exc}")
+                        else:
+                            st.info("No remaining timed phrases are available to remove. Undo or reset the timeline to restore source material.")
+
                         first_time = float(candidate_cues[0].get("start", 0.0))
                         last_cue = candidate_cues[-1]
                         last_time = float(last_cue.get("start", 0.0)) + max(0.0, float(last_cue.get("duration", 0.0)))
                         st.caption(
                             f"{len(candidate_cues)} timed cues · {format_duration(first_time)}–{format_duration(last_time)}. "
-                            "Edit words only, one line per cue. Source timing and order stay fixed; the original transcript is preserved."
+                            "Correct recognized words below. Text corrections preserve each source cue's timing; the original transcript remains unchanged."
                         )
                         transcript_key = f"{key_base}_transcript_text"
                         bounds_key = f"{key_base}_transcript_bounds"
@@ -497,9 +1037,19 @@ if draft is not None and not draft._consumed:
                             st.session_state.pop(transcript_key, None)
                         st.session_state[bounds_key] = current_bounds
                         original_lines = "\n".join(str(cue.get("text", "") or "") for cue in candidate_cues)
+                        saved_override = getattr(segment, "transcript_override", None)
+                        restored_lines = original_lines
+                        if isinstance(saved_override, list) and len(saved_override) == len(candidate_cues):
+                            timing_matches = all(
+                                abs(float(saved.get("start", -999)) - float(original.get("start", 0))) < 0.02
+                                and abs(float(saved.get("duration", -999)) - float(original.get("duration", 0))) < 0.02
+                                for saved, original in zip(saved_override, candidate_cues)
+                            )
+                            if timing_matches:
+                                restored_lines = "\n".join(str(cue.get("text", "") or "") for cue in saved_override)
                         edited_lines = st.text_area(
                             "Timed transcript cues",
-                            value=original_lines,
+                            value=restored_lines,
                             key=transcript_key,
                             height=170,
                             help="Do not add/remove lines: each line is tied to an existing source cue timestamp.",
@@ -510,7 +1060,17 @@ if draft is not None and not draft._consumed:
                                 st.caption("Corrections will apply only to this candidate's burned-in captions and SRT/VTT sidecars.")
                             except ValueError as transcript_exc:
                                 st.warning(f"Transcript correction not applied: {transcript_exc} The original cue text will be used.")
-                edited_segment = _editable_segment(segment, start_value, end_value, transcript_override=transcript_override)
+                edited_segment = _editable_segment(segment, start_value, end_value, transcript_override=transcript_override, edit_ranges=edit_ranges_to_render)
+            review_state_rows.append({
+                "index": idx,
+                "segment": segment,
+                "included": bool(included),
+                "start_time": float(start_value),
+                "end_time": float(end_value),
+                "transcript_override": transcript_override,
+                "edit_ranges": edit_ranges_to_render,
+                "decision": "KEEP" if included and end_value > start_value else ("REJECT" if not included else "REVIEW"),
+            })
             st.markdown(f"**Hook:** {safe_html(segment.hook)}")
             st.caption(segment.reason)
             with st.expander("Editorial evidence (AI assessment; verify before publishing)", expanded=False):
@@ -521,15 +1081,37 @@ if draft is not None and not draft._consumed:
                 st.warning(safe_html(getattr(segment, 'uncertainty_note', 'Review context and source before publishing.')))
             if included and end_value > start_value:
                 selected_segments.append(edited_segment)
+    if draft.project_id and review_state_rows:
+        try:
+            PROJECT_STORE.save_candidate_review_states(draft.project_id, review_state_rows)
+            PROJECT_STORE.set_status(draft.project_id, "review_pending")
+        except Exception as state_save_exc:
+            st.warning(f"Review changes are active in this session but could not be persisted: {state_save_exc}")
+            log_event("project_review_save_failed", project_id=draft.project_id, error=str(state_save_exc)[:400])
+    saved_artifact_rows = [
+        item for item in st.session_state.get("saved_project_artifacts", [])
+        if item.get("kind") == "mp4" and Path(item.get("path", "")).is_file()
+    ]
+    if saved_artifact_rows:
+        with st.expander(f"Previously rendered exports for this project ({len(saved_artifact_rows)})", expanded=False):
+            for artifact in saved_artifact_rows:
+                st.caption(Path(artifact["path"]).name)
+                st.code(artifact["path"], language=None)
     action_cols = st.columns([1, 1, 2])
     render_clicked = action_cols[0].button(
         f"🚀 Render {len(selected_segments)} selected clip(s)",
         type="primary", disabled=not selected_segments or not draft_review_valid,
         key=f"render_selected_{draft.job_id}",
     )
-    cancel_clicked = action_cols[1].button("Discard analysis", key=f"discard_{draft.job_id}")
+    close_label = "Save & close project" if draft.project_id else "Discard analysis"
+    cancel_clicked = action_cols[1].button(close_label, key=f"discard_{draft.job_id}")
     action_cols[2].caption("AI estimates are advisory. Exported files are not automatically published to TikTok, YouTube, or other platforms.")
     if cancel_clicked:
+        if draft.project_id:
+            try:
+                PROJECT_STORE.set_status(draft.project_id, "closed")
+            except Exception as close_exc:
+                st.warning(f"Project decisions are saved, but the close status could not be updated: {close_exc}")
         remove_workspace(draft.workspace)
         st.session_state.pop("prepared_job", None)
         st.rerun()
@@ -542,8 +1124,13 @@ if draft is not None and not draft._consumed:
             render_status.info(message)
 
         try:
+            if draft.project_id:
+                PROJECT_STORE.set_status(draft.project_id, "rendering")
             rendered = render_prepared(draft, selected_segments, on_progress=render_progress_callback)
             new_results = _results_to_ui(rendered)
+            if draft.project_id:
+                PROJECT_STORE.record_render_results(draft.project_id, new_results)
+                st.session_state.saved_project_artifacts = PROJECT_STORE.load_project(draft.project_id).get("artifacts", [])
             existing_results = list(st.session_state.get("results", []))
             existing_results.extend(new_results)
             st.session_state.results = existing_results
@@ -557,6 +1144,16 @@ if draft is not None and not draft._consumed:
                 st.error("Render / hard-quality failures (these candidates were not exported):\n" + "\n".join(rendered.render_failures))
         except Exception as render_exc:
             st.error(str(render_exc))
+            if draft.project_id:
+                try:
+                    PROJECT_STORE.set_status(draft.project_id, "render_failed")
+                    # render_prepared cleans its temporary workspace even on failure.
+                    # Recreate the review draft from the durable source and saved decisions.
+                    restored, saved_data = _restore_project_draft(draft.project_id)
+                    st.session_state.prepared_job = restored
+                    st.session_state.saved_project_artifacts = saved_data.get("artifacts", [])
+                except Exception as restore_exc:
+                    st.error(f"The render failed and the saved draft could not be reloaded: {restore_exc}")
         finally:
             render_progress.empty()
 
@@ -598,7 +1195,7 @@ if results:
                         meta = item.get("media_meta", {}) or {}
                         qc = meta.get("qc", {}) if isinstance(meta.get("qc", {}), dict) else {}
                         artifact_names = {}
-                        for key in ("path", "srt_path", "vtt_path", "thumbnail_path"):
+                        for key in ("path", "srt_path", "vtt_path", "thumbnail_path", "edit_timeline_path"):
                             file_value = item.get(key)
                             if file_value:
                                 artifact = Path(file_value)
@@ -646,6 +1243,13 @@ if results:
                             "srt_filename": artifact_names.get("srt_path"),
                             "vtt_filename": artifact_names.get("vtt_path"),
                             "thumbnail_filename": artifact_names.get("thumbnail_path"),
+                            "edit_timeline_filename": artifact_names.get("edit_timeline_path"),
+                            "editorial_decision": getattr(segment, "editorial_decision", "KEEP"),
+                            "story_integrity_decision": getattr(segment, "story_integrity_decision", "REVIEW"),
+                            "story_integrity_issues": getattr(segment, "story_integrity_issues", []),
+                            "boundary_repair_actions": getattr(segment, "boundary_repair_actions", []),
+                            "original_start_seconds": getattr(segment, "original_start_time", None),
+                            "original_end_seconds": getattr(segment, "original_end_time", None),
                         })
                     manifest = {
                         "manifest_version": 3,
@@ -655,7 +1259,7 @@ if results:
                         "source_url": source_info.get("url") or source_info.get("webpage_url"),
                         "platform": st.session_state.get("platform", "tiktok"),
                         "clips": manifest_clips,
-                        "interpretation_note": "Editorial Potential and evidence summaries are uncalibrated AI estimates, not measured performance probabilities. QC warnings are heuristics. Confirm story, captions, rights and the final edit before publishing.",
+                        "interpretation_note": "Editorial Potential and semantic story completeness are uncalibrated AI estimates, not measured performance probabilities. Story boundary checks are deterministic heuristics and may require review. QC warnings are heuristics. Original AI boundaries and repair actions are retained for reversal. Confirm story, captions, rights and the final edit before publishing.",
                     }
                     archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                     csv_buffer = io.StringIO(newline="")
@@ -667,13 +1271,15 @@ if results:
                         "ai_editorial_estimate", "story_completeness_score", "story_complete_estimate",
                         "reframing_strategy", "caption_preset", "qc_status", "qc_hard_failures",
                         "qc_repair_suggestions", "qc_human_review_warnings", "qc_warnings",
-                        "srt_filename", "vtt_filename", "thumbnail_filename",
+                        "srt_filename", "vtt_filename", "thumbnail_filename", "edit_timeline_filename", "editorial_decision",
+                        "story_integrity_decision", "story_integrity_issues", "boundary_repair_actions",
+                        "original_start_seconds", "original_end_seconds",
                     ]
                     writer = csv.DictWriter(csv_buffer, fieldnames=csv_fields, extrasaction="ignore")
                     writer.writeheader()
                     for record in manifest_clips:
                         flat_record = dict(record)
-                        for key in ("hashtags", "keywords", "qc_hard_failures", "qc_repair_suggestions", "qc_human_review_warnings", "qc_warnings"):
+                        for key in ("hashtags", "keywords", "qc_hard_failures", "qc_repair_suggestions", "qc_human_review_warnings", "qc_warnings", "story_integrity_issues", "boundary_repair_actions"):
                             flat_record[key] = "; ".join(map(str, flat_record.get(key) or []))
                         writer.writerow(flat_record)
                     archive.writestr("manifest.csv", csv_buffer.getvalue())
@@ -774,7 +1380,7 @@ if results:
             st.caption(f"✂️ Pacing tightened: removed ~{item.get('seconds_removed_by_pacing', 0):.1f}s of dead air")
         with open(path, "rb") as file:
             st.download_button("⬇️ Download MP4", data=file.read(), file_name=path.name, mime="video/mp4", key=f"download_{idx}", use_container_width=True)
-        extra_cols = st.columns(3)
+        extra_cols = st.columns(4)
         if item.get("srt_path") and Path(item["srt_path"]).exists():
             with extra_cols[0]:
                 with open(item["srt_path"], "rb") as f:
@@ -787,4 +1393,8 @@ if results:
             with extra_cols[2]:
                 with open(item["thumbnail_path"], "rb") as f:
                     st.download_button("🖼️ Cover", data=f.read(), file_name=Path(item["thumbnail_path"]).name, key=f"cover_{idx}", use_container_width=True)
+        if item.get("edit_timeline_path") and Path(item["edit_timeline_path"]).exists():
+            with extra_cols[3]:
+                with open(item["edit_timeline_path"], "rb") as f:
+                    st.download_button("🧭 Edit timeline", data=f.read(), file_name=Path(item["edit_timeline_path"]).name, mime="application/json", key=f"edl_{idx}", use_container_width=True)
         st.divider()

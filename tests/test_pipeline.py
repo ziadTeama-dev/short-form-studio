@@ -48,6 +48,7 @@ class PipelineOrchestrationTestBase(unittest.TestCase):
             "build_shot_boundaries": MagicMock(return_value=[0.0, 120.0]),
             "sample_frames": MagicMock(return_value=[]),
             "analyze_transcript": MagicMock(return_value=[_fake_segment(1), _fake_segment(2)]),
+            "analyze_visual_motion_events": MagicMock(return_value=[]),
             "resolve_caption_selection": MagicMock(return_value=("viral", "highlight_phrase")),
             "validate_rendered_clip": MagicMock(return_value={"duration": 9.0, "width": 1080, "height": 1920, "codec": "h264"}),
             "write_sidecar_captions": MagicMock(return_value={"srt": "clip.srt", "vtt": "clip.vtt"}),
@@ -148,6 +149,84 @@ class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
         self.assertEqual(call["creator_brief"], brief)
         self.assertEqual(call["video_path"], Path("/tmp/fake_source.mp4"))
         self.assertTrue(str(call["candidate_frame_dir"]).endswith("analysis/candidate_frames"))
+
+
+    def test_audio_event_signals_are_optional_and_forwarded_to_candidate_analysis(self):
+        event = {
+            "event_type": "energy_spike", "start_time": 20.0, "end_time": 20.5,
+            "confidence": 0.7, "provenance": "signal_heuristic",
+            "detector": "rms_window_heuristic_v1", "features": {"delta_db": 12.0},
+        }
+        with patch.object(self.pipeline, "analyze_audio_events", return_value=[event]) as detector:
+            self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(concurrency=1, audio_event_analysis_enabled=True),
+            )
+        detector.assert_called_once()
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["audio_events"], [event])
+
+    def test_audio_event_analysis_can_be_disabled_without_blocking_pipeline(self):
+        with patch.object(self.pipeline, "analyze_audio_events") as detector:
+            self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(concurrency=1, audio_event_analysis_enabled=False),
+            )
+        detector.assert_not_called()
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["audio_events"], [])
+
+    def test_visual_motion_signals_are_optional_and_forwarded_to_candidate_analysis(self):
+        event = {
+            "event_type": "motion_spike", "start_time": 20.0, "end_time": 21.0,
+            "confidence": 0.68, "provenance": "visual_signal_heuristic",
+            "detector": "sparse_optical_flow_v1", "features": {"mean_flow_magnitude": 0.8},
+        }
+        with patch.object(self.pipeline, "analyze_visual_motion_events", return_value=[event]) as detector:
+            self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(concurrency=1, visual_motion_analysis_enabled=True),
+            )
+        detector.assert_called_once()
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["visual_events"], [event])
+
+    def test_visual_motion_analysis_is_disabled_by_default_and_does_not_block_pipeline(self):
+        with patch.object(self.pipeline, "analyze_visual_motion_events") as detector:
+            self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(concurrency=1),
+            )
+        detector.assert_not_called()
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["visual_events"], [])
+
+    def test_auto_reframing_strategy_reaches_shared_render_path_with_ai_as_hint(self):
+        options = self.pipeline.PipelineOptions(concurrency=1, reframing_override="auto")
+        self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        kwargs = self.process_clip_mock.call_args_list[0].kwargs
+        self.assertEqual(kwargs["reframing_strategy"], "auto")
+        self.assertEqual(kwargs["reframing_hint"], "smooth_face")
+
+    def test_youtube_processing_continues_when_no_transcript_is_available(self):
+        self.mocks["get_transcript"].return_value = []
+        self.mocks["get_local_transcript"].side_effect = RuntimeError("no speech detected")
+        options = self.pipeline.PipelineOptions(concurrency=1)
+        result = self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        call = self.mocks["analyze_transcript"].call_args.kwargs
+        self.assertEqual(call["transcript_data"], [])
+        self.assertTrue(call["shot_boundaries"])
+
+    def test_upload_without_audio_or_transcript_uses_visual_first_path(self):
+        import tempfile
+        self.mocks["validate_media_file"].return_value = {
+            "duration": 120.0, "width": 1920, "height": 1080, "has_audio": False,
+        }
+        self.mocks["get_local_transcript"].side_effect = RuntimeError("no audio stream")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "silent.mp4"
+            source.write_bytes(b"synthetic fixture bytes")
+            options = self.pipeline.PipelineOptions(concurrency=1)
+            result = self.pipeline.run_upload(source, "fake-key", options)
+        self.assertEqual(len(result.clips), 2)
+        self.assertEqual(self.mocks["analyze_transcript"].call_args.kwargs["transcript_data"], [])
 
 
 class TestRenderFailureHandling(PipelineOrchestrationTestBase):
@@ -261,3 +340,39 @@ def test_render_uses_candidate_local_transcript_override_for_burned_captions_and
     assert sidecar_mock.call_args.args[:3] == (corrected, 1.0, 10.0)
     assert sidecar_mock.call_args.args[3] == Path(clip.path)
     assert original[0]["text"] == "wrong"
+
+
+def test_sidecar_transcript_uses_output_timeline_after_jump_cuts(tmp_path):
+    import modules.pipeline as pipeline
+    from modules.edit_timeline import EditDecisionList
+    from modules.platforms import get_platform_profile
+
+    transcript = [
+        {"start": 11.0, "duration": 0.5, "text": "before"},
+        {"start": 15.0, "duration": 0.5, "text": "removed"},
+        {"start": 17.0, "duration": 0.5, "text": "after"},
+    ]
+    edl = EditDecisionList.from_kept_ranges(10.0, 20.0, [(0.0, 4.0), (6.0, 10.0)])
+    result = ProcessClipResult(
+        path="unused.mp4", start_time=10.0, end_time=20.0, duration=8.0,
+        jump_cuts_applied=True, seconds_removed_by_pacing=2.0, edit_timeline=edl,
+    )
+    output_dir = tmp_path / "out"
+    with patch.object(pipeline, "OUTPUT_DIR", output_dir), \
+         patch.object(pipeline, "process_clip", return_value=result), \
+         patch.object(pipeline, "validate_rendered_clip", return_value={"duration": 8.0, "width": 1080, "height": 1920, "codec": "h264"}), \
+         patch.object(pipeline, "write_sidecar_captions", return_value={"srt": "captions.srt", "vtt": "captions.vtt"}) as sidecar_mock, \
+         patch.object(pipeline, "make_output_filename", return_value="edl-sidecar-test.mp4"):
+        clip = pipeline._render_one_clip(
+            job_id="test-edl", idx=1, segment=_fake_segment(95, start=10.0, end=20.0),
+            actual_video_path=Path("unused-source.mp4"), transcript_for_render=transcript,
+            shot_boundaries=[0.0, 120.0], source_id="source",
+            options=pipeline.PipelineOptions(export_subtitles=True, export_thumbnail=False),
+            platform_profile=get_platform_profile("tiktok"),
+        )
+    mapped_cues, output_start, output_end, _ = sidecar_mock.call_args.args
+    assert [row["text"] for row in mapped_cues] == ["before", "after"]
+    assert [row["start"] for row in mapped_cues] == [1.0, 5.0]
+    assert output_start == 0.0
+    assert output_end == 8.0
+    assert clip.edit_timeline_path and Path(clip.edit_timeline_path).is_file()

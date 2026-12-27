@@ -89,7 +89,10 @@ class CoreTests(unittest.TestCase):
             {"start": 1.0, "duration": 2.5, "text": "we all humans were given 5 lakh 25"},
             {"start": 3.7, "duration": 1.0, "text": "and that changed everything."},
         ]
-        result = _refine_boundaries([seg], transcript, 10)
+        # This test isolates cue-boundary repair from the production 8s minimum gate.
+        from unittest.mock import patch
+        with patch("modules.gemini_analyzer.MIN_CLIP_DURATION", 2):
+            result = _refine_boundaries([seg], transcript, 10)
         self.assertEqual(len(result), 1)
         self.assertLessEqual(result[0].start_time, 1.0)
         self.assertGreaterEqual(result[0].end_time, 3.5)

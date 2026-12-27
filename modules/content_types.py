@@ -16,6 +16,9 @@ BASE_WEIGHTS = {
     "visual": 0.08, "context": 0.10, "shareability": 0.08, "curiosity": 0.08,
     "novelty": 0.05, "entertainment": 0.05, "comment": 0.04, "rewatch": 0.04,
     "narrative": 0.04, "payoff": 0.04, "audio": 0.04,
+    # Used by existing education/debate bias rules; without base weights these
+    # dimensions silently disappeared during normalization.
+    "clarity": 0.04, "conflict": 0.04,
 }
 
 _CONTENT_BIASES = {

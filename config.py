@@ -11,6 +11,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "output"
+PROJECTS_DIR = BASE_DIR / ".shortform_projects"
 CACHE_DIR = TEMP_DIR / "cache"
 FRAME_DIR = TEMP_DIR / "frames"
 
@@ -35,8 +36,12 @@ OUTPUT_FPS = 30
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "120"))
 GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1")
-AI_CRITIC_RETRIES = int(os.getenv("AI_CRITIC_RETRIES", "0"))
+AI_CRITIC_RETRIES = int(os.getenv("AI_CRITIC_RETRIES", "2"))
 # Long final critiques run as Gemini background interactions and are polled.
+# Retry creation separately because a transient 429/5xx can reject the job before
+# an interaction ID exists; this is independent of sync-critique retry settings.
+GEMINI_BACKGROUND_START_RETRIES = max(0, int(os.getenv("GEMINI_BACKGROUND_START_RETRIES", "2")))
+GEMINI_BACKGROUND_POLL_RETRIES = max(0, int(os.getenv("GEMINI_BACKGROUND_POLL_RETRIES", "2")))
 GEMINI_BACKGROUND_CRITIQUE = os.getenv("GEMINI_BACKGROUND_CRITIQUE", "true").lower() in {"1", "true", "yes", "on"}
 GEMINI_BACKGROUND_POLL_SECONDS = float(os.getenv("GEMINI_BACKGROUND_POLL_SECONDS", "4"))
 GEMINI_BACKGROUND_MAX_WAIT = int(os.getenv("GEMINI_BACKGROUND_MAX_WAIT", "900"))

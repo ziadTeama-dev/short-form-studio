@@ -86,6 +86,8 @@ def _options_from_args(args: argparse.Namespace) -> PipelineOptions:
         normalize_loudness=not args.no_normalize_loudness,
         tighten_pacing=args.tighten_pacing,
         clean_audio=args.clean_audio,
+        audio_event_analysis_enabled=not args.no_audio_event_analysis,
+        visual_motion_analysis_enabled=args.visual_motion_analysis,
         export_subtitles=not args.no_subtitles,
         export_thumbnail=not args.no_thumbnail,
         concurrency=args.concurrency,
@@ -146,6 +148,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-captions", action="store_true", help="don't burn in captions")
     parser.add_argument("--source-has-burned-captions", action="store_true", help="avoid adding duplicate captions to uploaded video that already has visible text")
     parser.add_argument("--tighten-pacing", action="store_true", help="cut long internal dead-air pauses (opt-in)")
+    parser.add_argument("--no-audio-event-analysis", action="store_true", help="skip the extra local RMS/peak event pass")
+    parser.add_argument("--visual-motion-analysis", action="store_true", help="enable optional sparse optical-flow motion-event discovery (CPU cost; heuristic only)")
     parser.add_argument("--no-normalize-loudness", action="store_true", help="skip loudness normalization")
     parser.add_argument("--clean-audio", action="store_true", help="denoise + remove low-end rumble (opt-in)")
     parser.add_argument("--no-subtitles", action="store_true", help="skip SRT/VTT sidecar export")

@@ -8,7 +8,7 @@ import re
 from collections import Counter
 
 from .embeddings import HashEmbeddingProvider, SentenceTransformerProvider, cosine_similarity
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 
@@ -25,6 +25,8 @@ class Candidate:
     # claim that the scene change itself is funny/emotional/important.
     source_type: str = "transcript"
     signal_features: tuple[tuple[str, float], ...] = ()
+    # Evidence notes are timestamped measurements or explicitly unverified proxies.
+    event_evidence: tuple[str, ...] = ()
 
 
 def _clean(text: str) -> str:
@@ -169,7 +171,7 @@ def _score_hint(text: str, duration: float) -> tuple[float, float]:
 def candidate_script_bucket(text: str, source_type: str = "transcript") -> str:
     """Coarsely classify script mix for balanced sampling, not language ID."""
     if source_type != "transcript" and (
-        not text.strip() or "VISUAL-ONLY" in text.upper()
+        not text.strip() or "VISUAL-ONLY" in text.upper() or "VISUAL-MOTION-ONLY" in text.upper()
     ):
         # Placeholder wording is metadata, not evidence that the source uses
         # Latin script. Do not let it consume the English-language quota.
@@ -253,6 +255,209 @@ def generate_scene_candidates(
         ))
     return out
 
+
+
+def _validated_signal_events(signal_events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Validate source-timestamped audio/visual signal records, not semantics."""
+    valid: list[dict[str, Any]] = []
+    allowed_by_provenance = {
+        "signal_heuristic": {"energy_spike", "energy_drop", "near_silence"},
+        "visual_signal_heuristic": {"motion_spike"},
+    }
+    for event in signal_events or []:
+        if not isinstance(event, dict):
+            continue
+        provenance = str(event.get("provenance", ""))
+        allowed_types = allowed_by_provenance.get(provenance, set())
+        try:
+            start = max(0.0, float(event["start_time"]))
+            end = max(start, float(event["end_time"]))
+            confidence = max(0.0, min(1.0, float(event.get("confidence", 0.0))))
+        except (KeyError, TypeError, ValueError):
+            continue
+        event_type = str(event.get("event_type", ""))
+        if event_type not in allowed_types or end <= start:
+            continue
+        valid.append({**event, "start_time": start, "end_time": end, "confidence": confidence})
+    return sorted(valid, key=lambda event: event["start_time"])
+
+
+def _validated_audio_events(audio_events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Backward-compatible audio-only validator."""
+    return [event for event in _validated_signal_events(audio_events)
+            if event.get("provenance") == "signal_heuristic"]
+
+
+def _signal_evidence_for_window(
+    start: float, end: float, signal_events: list[dict[str, Any]], *, limit: int = 4,
+) -> tuple[str, ...]:
+    notes: list[str] = []
+    for event in signal_events:
+        if float(event["end_time"]) <= start or float(event["start_time"]) >= end:
+            continue
+        features = event.get("features", {}) if isinstance(event.get("features"), dict) else {}
+        extra = ""
+        if "delta_db" in features:
+            extra = f", energy_delta={float(features['delta_db']):.1f}dB"
+        if "mean_flow_magnitude" in features:
+            extra += f", mean_flow={float(features['mean_flow_magnitude']):.2f}"
+        notes.append(
+            f"{event['event_type']} at {float(event['start_time']):.2f}-"
+            f"{float(event['end_time']):.2f}s (heuristic_strength={float(event['confidence']):.2f}"
+            f"{extra}; provenance={event.get('provenance', 'unknown')}; semantic_cause=unknown)"
+        )
+        if len(notes) >= max(1, int(limit)):
+            break
+    return tuple(notes)
+
+
+def _audio_evidence_for_window(
+    start: float, end: float, audio_events: list[dict[str, Any]], *, limit: int = 4,
+) -> tuple[str, ...]:
+    """Backward-compatible name retained for audio-only callers."""
+    return _signal_evidence_for_window(start, end, audio_events, limit=limit)
+
+
+def generate_audio_event_candidates(
+    transcript: list[dict[str, Any]],
+    audio_events: list[dict[str, Any]] | None,
+    video_duration: float,
+    *,
+    start_candidate_id: int = 1,
+    max_candidates: int = 8,
+    max_duration: float = 90.0,
+) -> list[Candidate]:
+    """Create bounded windows around acoustic changes without semantic labels."""
+    duration = max(0.0, float(video_duration))
+    if duration < 6.0 or max_candidates <= 0:
+        return []
+    events = [event for event in _validated_audio_events(audio_events)
+              if event["event_type"] in {"energy_spike", "energy_drop"}
+              and float(event["confidence"]) >= 0.45]
+    ranked = sorted(events, key=lambda event: (float(event["confidence"]), event["event_type"] == "energy_spike"), reverse=True)
+    chosen: list[dict[str, Any]] = []
+    for event in ranked:
+        midpoint = (float(event["start_time"]) + float(event["end_time"])) / 2.0
+        if any(abs(midpoint - (float(kept["start_time"]) + float(kept["end_time"])) / 2.0) < 7.0 for kept in chosen):
+            continue
+        chosen.append(event)
+        if len(chosen) >= min(8, max_candidates):
+            break
+    out: list[Candidate] = []
+    preferred_window = min(18.0, max(6.0, float(max_duration)), duration)
+    for event in sorted(chosen, key=lambda item: float(item["start_time"])):
+        center = (float(event["start_time"]) + float(event["end_time"])) / 2.0
+        start = max(0.0, min(center - preferred_window * 0.40, duration - preferred_window))
+        end = min(duration, start + preferred_window)
+        if end - start < 6.0:
+            continue
+        nearby_text = [
+            str(entry.get("text", "")).strip() for entry in transcript
+            if str(entry.get("text", "")).strip() and _entry_overlaps(entry, start, end)
+        ]
+        text = " ".join(nearby_text) if nearby_text else (
+            f"[AUDIO-SIGNAL-ONLY WINDOW near {center:.2f}s; acoustic energy change detected; "
+            "visual meaning and semantic cause unverified]"
+        )
+        evidence = _signal_evidence_for_window(start, end, [event])
+        signal_features = _score_features(" ".join(nearby_text), end - start)
+        signal_features["audio_event_strength"] = float(event["confidence"])
+        signal_features["audio_energy_spike"] = 1.0 if event["event_type"] == "energy_spike" else 0.0
+        out.append(Candidate(
+            candidate_id=start_candidate_id + len(out),
+            start_time=round(start, 2), end_time=round(end, 2), text=text,
+            hook_hint=signal_features["hook_hint"], density_hint=signal_features["word_density"],
+            semantic_fingerprint=_fingerprint(" ".join(nearby_text)),
+            source_type="audio_event_proxy",
+            signal_features=tuple(sorted(signal_features.items())),
+            event_evidence=evidence,
+        ))
+    return out
+
+
+def generate_visual_event_candidates(
+    transcript: list[dict[str, Any]],
+    visual_events: list[dict[str, Any]] | None,
+    video_duration: float,
+    *,
+    start_candidate_id: int = 1,
+    max_candidates: int = 8,
+    max_duration: float = 90.0,
+) -> list[Candidate]:
+    """Create bounded discovery windows near optical-flow spikes, not action labels."""
+    duration = max(0.0, float(video_duration))
+    if duration < 6.0 or max_candidates <= 0:
+        return []
+    events = [event for event in _validated_signal_events(visual_events)
+              if event["provenance"] == "visual_signal_heuristic"
+              and event["event_type"] == "motion_spike" and float(event["confidence"]) >= 0.45]
+    ranked = sorted(events, key=lambda event: float(event["confidence"]), reverse=True)
+    chosen: list[dict[str, Any]] = []
+    for event in ranked:
+        midpoint = (float(event["start_time"]) + float(event["end_time"])) / 2.0
+        if any(abs(midpoint - (float(kept["start_time"]) + float(kept["end_time"])) / 2.0) < 7.0 for kept in chosen):
+            continue
+        chosen.append(event)
+        if len(chosen) >= min(8, max_candidates):
+            break
+    out: list[Candidate] = []
+    preferred_window = min(18.0, max(6.0, float(max_duration)), duration)
+    for event in sorted(chosen, key=lambda item: float(item["start_time"])):
+        center = (float(event["start_time"]) + float(event["end_time"])) / 2.0
+        start = max(0.0, min(center - preferred_window * 0.40, duration - preferred_window))
+        end = min(duration, start + preferred_window)
+        if end - start < 6.0:
+            continue
+        nearby_text = [
+            str(entry.get("text", "")).strip() for entry in transcript
+            if str(entry.get("text", "")).strip() and _entry_overlaps(entry, start, end)
+        ]
+        text = " ".join(nearby_text) if nearby_text else (
+            f"[VISUAL-MOTION-ONLY WINDOW near {center:.2f}s; elevated optical-flow magnitude; "
+            "cause/action/interactions unverified]"
+        )
+        evidence = _signal_evidence_for_window(start, end, [event])
+        features = _score_features(" ".join(nearby_text), end - start)
+        features["visual_motion_strength"] = float(event["confidence"])
+        features["visual_motion_event_count"] = 1.0
+        out.append(Candidate(
+            candidate_id=start_candidate_id + len(out),
+            start_time=round(start, 2), end_time=round(end, 2), text=text,
+            hook_hint=features["hook_hint"], density_hint=features["word_density"],
+            semantic_fingerprint=_fingerprint(" ".join(nearby_text)),
+            source_type="visual_motion_proxy",
+            signal_features=tuple(sorted(features.items())),
+            event_evidence=evidence,
+        ))
+    return out
+
+
+def _attach_signal_evidence(candidates: list[Candidate], signal_events: list[dict[str, Any]]) -> list[Candidate]:
+    """Fuse overlapping audio/visual measurements into existing candidates."""
+    fused: list[Candidate] = []
+    for candidate in candidates:
+        evidence = _signal_evidence_for_window(candidate.start_time, candidate.end_time, signal_events)
+        if not evidence:
+            fused.append(candidate)
+            continue
+        features = dict(candidate.signal_features)
+        relevant = [event for event in signal_events if float(event["end_time"]) > candidate.start_time and float(event["start_time"]) < candidate.end_time]
+        audio_relevant = [event for event in relevant if event.get("provenance") == "signal_heuristic"]
+        visual_relevant = [event for event in relevant if event.get("provenance") == "visual_signal_heuristic"]
+        if audio_relevant:
+            spikes = [event for event in audio_relevant if event["event_type"] == "energy_spike"]
+            features["audio_event_count"] = float(len(audio_relevant))
+            features["audio_energy_spike_count"] = float(len(spikes))
+            features["audio_event_strength"] = max(float(event["confidence"]) for event in audio_relevant)
+        if visual_relevant:
+            features["visual_motion_event_count"] = float(len(visual_relevant))
+            features["visual_motion_strength"] = max(float(event["confidence"]) for event in visual_relevant)
+        fused.append(replace(
+            candidate,
+            signal_features=tuple(sorted(features.items())),
+            event_evidence=tuple(dict.fromkeys((*candidate.event_evidence, *evidence))),
+        ))
+    return fused
 
 def _entry_overlaps(entry: dict[str, Any], start: float, end: float) -> bool:
     try:
@@ -370,8 +575,10 @@ def generate_candidates(
     max_duration: float = 90.0,
     video_duration: float | None = None,
     shot_boundaries: list[float] | None = None,
+    audio_events: list[dict[str, Any]] | None = None,
+    visual_events: list[dict[str, Any]] | None = None,
 ) -> list[Candidate]:
-    """Generate diverse transcript and optional scene-change candidates."""
+    """Generate diverse transcript, scene-change, audio, and visual proxy candidates."""
     units = build_units(transcript)
 
     raw: list[Candidate] = []
@@ -403,21 +610,46 @@ def generate_candidates(
 
     if video_duration is not None and shot_boundaries:
         scene_cap = max(3, min(12, max_candidates // 6)) if max_candidates >= 3 else max_candidates
-        raw.extend(generate_scene_candidates(
+        scene_candidates = generate_scene_candidates(
             transcript, video_duration, shot_boundaries,
             start_candidate_id=cid, max_candidates=scene_cap,
+            max_duration=max_duration,
+        )
+        raw.extend(scene_candidates)
+        cid += len(scene_candidates)
+    if video_duration is not None and audio_events:
+        audio_cap = max(2, min(8, max_candidates // 8)) if max_candidates >= 8 else max_candidates
+        audio_candidates = generate_audio_event_candidates(
+            transcript, audio_events, video_duration,
+            start_candidate_id=cid, max_candidates=audio_cap,
+            max_duration=max_duration,
+        )
+        raw.extend(audio_candidates)
+        cid += len(audio_candidates)
+    if video_duration is not None and visual_events:
+        visual_cap = max(2, min(8, max_candidates // 8)) if max_candidates >= 8 else max_candidates
+        raw.extend(generate_visual_event_candidates(
+            transcript, visual_events, video_duration,
+            start_candidate_id=cid, max_candidates=visual_cap,
             max_duration=max_duration,
         ))
     if not raw:
         return []
+
+    validated_events = _validated_signal_events([*(audio_events or []), *(visual_events or [])])
+    if validated_events:
+        raw = _attach_signal_evidence(raw, validated_events)
 
     # Keep high-signal candidates but also preserve temporal diversity.
     # Consider the small scene-proxy quota early, otherwise empty-transcript
     # visual windows always sink to the bottom on their intentionally neutral
     # text score and can never reach the model.
     raw.sort(key=lambda c: (
-        0 if c.source_type == "scene_change_proxy" else 1,
-        -(0.6 * c.hook_hint + 0.4 * c.density_hint),
+        0 if c.source_type != "transcript" else 1,
+        -(0.55 * c.hook_hint + 0.35 * c.density_hint + 0.10 * max(
+            dict(c.signal_features).get("audio_event_strength", 0.0),
+            dict(c.signal_features).get("visual_motion_strength", 0.0),
+        )),
     ))
     selected: list[Candidate] = []
     # Batch once per candidate pool rather than repeatedly hashing each
@@ -429,19 +661,19 @@ def generate_candidates(
     source_counts: dict[str, int] = {}
     bucket_count = max(1, len(set(int(c.start_time // 60) for c in raw)))
     per_minute_target = max(4, min(7, int(math.ceil(max_candidates / bucket_count))))
-    scene_quota = max(3, max_candidates // 6) if any(c.source_type != "transcript" for c in raw) else 0
+    proxy_quota = max(3, max_candidates // 6) if any(c.source_type != "transcript" for c in raw) else 0
     max_per_script = max(4, int(math.ceil(max_candidates * 0.7)))
     for cand in raw:
         bucket = int(cand.start_time // 60)
         if max_per_minute.get(bucket, 0) >= per_minute_target:
             continue
         script = candidate_script_bucket(cand.text, cand.source_type)
-        scene_count = source_counts.get("scene_change_proxy", 0)
+        proxy_count = sum(count for source, count in source_counts.items() if source != "transcript")
         if cand.source_type == "transcript" and script_counts.get(script, 0) >= max_per_script:
             continue
-        # Preserve a small quota for scene-driven discoveries even when they
-        # overlap transcript windows; they provide a distinct evidence source.
-        preserve_scene = cand.source_type == "scene_change_proxy" and scene_count < scene_quota
+        # Preserve a small quota for non-transcript signal-driven discoveries
+        # even when they overlap transcript windows; they supply distinct evidence.
+        preserve_proxy = cand.source_type != "transcript" and proxy_count < proxy_quota
         # Avoid nearly identical windows during local prefiltering.
         duplicate = False
         cand_vec = vectors_by_id.get(cand.candidate_id, [])
@@ -450,7 +682,7 @@ def generate_candidates(
             if _is_duplicate_candidate_pair(cand, kept, cand_vec, kept_vec):
                 duplicate = True
                 break
-        if duplicate and not preserve_scene:
+        if duplicate and not preserve_proxy:
             continue
         selected.append(cand)
         max_per_minute[bucket] = max_per_minute.get(bucket, 0) + 1

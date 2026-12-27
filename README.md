@@ -1,6 +1,6 @@
 
 ### AI request timeouts
-Gemini calls are bounded by `GEMINI_TIMEOUT` seconds (default 120s). Final critique retries are disabled by default so a slow/unreachable AI call cannot silently keep the Streamlit run blocked for many minutes. The SDK uses the stable Gemini API v1 by default.
+Gemini calls are bounded by `GEMINI_TIMEOUT` seconds (default 120s). Final critique retries are bounded: transient HTTP 429/5xx errors retry twice with exponential backoff by default; connection timeouts are not retried during background-job creation to avoid launching duplicate jobs. The SDK uses the stable Gemini API v1 by default.
 
 ## v23 Video Engine
 
@@ -24,6 +24,13 @@ A Streamlit app and Python CLI that turn YouTube videos or local uploads into sh
 - “Download All ZIP” packages successful MP4s and available SRT/VTT/cover files plus `manifest.json` and `manifest.csv` with source timestamps, packaging metadata, editorial evidence, and categorized QC fields (`manifest_version: 3`). These are local exports: the app does **not** directly publish or schedule posts to TikTok, Instagram, or YouTube.
 - The local analytics ledger now stores richer selection context and stable output clip IDs to support later comparison with creator-supplied platform results. CSV **import of actual platform performance is not implemented yet**, so logged AI estimates must not be confused with measured outcomes.
 - A new private JSONL benchmark under `benchmarks/editorial/` measures highlight recall@K, temporal IoU/boundary errors, human keep rate, story/context failures, duplication, caption correction burden, framing/QC failures, and known-only usage/cost, with language/genre slices and metric denominators. It contains templates only, not source media or real labeled results.
+
+## Phase 2 — Story integrity and reversible boundary repair (2026-10)
+
+- The final-critique pipeline now records deterministic transcript-boundary checks separately from Gemini's semantic completeness estimate. Small source-supported cue cuts can be repaired; uncertain context/payoff cases are flagged for review rather than treated as proven complete.
+- Original AI timestamps, applied repairs, and integrity issues are retained with the segment and exported in the JSON/CSV manifests. Candidate review shows the details and offers **Restore original AI boundaries**.
+- Explicitly reported missing setup/payoff evidence fails the quality gate. Visual-only sources are not rejected just for lacking speech, but story completeness remains a human-review responsibility when the available evidence cannot support it.
+- See `docs/PHASE_2_STORY_INTEGRITY.md` for files, tests, and incomplete checks. Full-suite/rending limitations are reported honestly; this is not a claim of measured improvement on published clips.
 
 ## v30 — Per-shot framing, prediction, identity and repair
 
@@ -747,7 +754,9 @@ The v22 test pass used a real 56.9s 1920×1080 H.264/AAC sample. A 15s segment w
 
 
 ### Long-running Gemini critique
-The final shortlist critique uses the Gemini Interactions API background execution path by default. It creates a background interaction and polls its status instead of holding one long model request open. Configure with `GEMINI_BACKGROUND_CRITIQUE`, `GEMINI_BACKGROUND_POLL_SECONDS`, and `GEMINI_BACKGROUND_MAX_WAIT`. The implementation falls back to the bounded synchronous critique only when the selected model/account rejects background execution.
+The final shortlist critique uses the Gemini Interactions API background execution path by default. It creates a background interaction and polls its status instead of holding one long model request open. Configure with `GEMINI_BACKGROUND_CRITIQUE`, `GEMINI_BACKGROUND_POLL_SECONDS`, `GEMINI_BACKGROUND_MAX_WAIT`, `GEMINI_BACKGROUND_START_RETRIES`, and `GEMINI_BACKGROUND_POLL_RETRIES`. The implementation falls back to the bounded synchronous critique only when the selected model/account rejects background execution.
+
+For `503 service_unavailable` / model high-demand errors, background job creation and status polling use bounded exponential backoff. Defaults are two retries for each phase; see [`docs/GEMINI_503_TROUBLESHOOTING.md`](docs/GEMINI_503_TROUBLESHOOTING.md) for configuration and limits. The app does not silently publish or approve uncritiqued candidates if Gemini remains unavailable.
 
 ## Reframing benchmark + quality evaluation
 
@@ -964,3 +973,45 @@ python -m pytest -q -o addopts='' tests/test_candidate_segmentation.py tests/tes
 ```
 
 GitHub Actions runs pytest on Python 3.11. Benchmark claims should only be made from reproducible, annotated source videos and recorded outputs; AI scores are estimates, not predictions of virality. See `docs/TECHNICAL_AUDIT.md` for verified findings and remaining risks.
+
+
+### Local audio-event discovery signals
+
+The pipeline can optionally perform a cached, CPU-first scan of audio energy using FFmpeg. It reports timestamped RMS/peak heuristics (`energy_spike`, `energy_drop`, and sustained `near_silence`) and can create a limited set of acoustic-transition candidates when speech transcription is absent. These are **not semantic detections**: the system does not infer that a spike is laughter, cheering, excitement, or an impact. Candidate-aligned visual review and editorial validation remain necessary. Disable the pass in Streamlit under **Audio & extras → Use local audio-event signals for discovery**, or use `--no-audio-event-analysis` with `cli.py`.
+
+### Optional sparse visual-motion discovery signals
+
+The shared pipeline can also opt into `sparse_optical_flow_v1`: FFmpeg samples grayscale frames at 1 FPS, scales them to 160×90, and estimates changes in optical-flow magnitude. The detector emits timestamped `motion_spike` proxies only; a spike does **not** establish that an action, reaction, object interaction, gameplay event, or emotion occurred. This experimental pass is **off by default** because it adds a video decode and CPU work. Enable **Analyze sparse visual motion (experimental)** under **Audio & extras** in Streamlit or pass `--visual-motion-analysis` to `cli.py`. Results are cached by source identity/size/duration and participate in analysis cache invalidation.
+
+
+## Local project persistence and resume (Phase 3)
+
+Successful Streamlit analyses are saved to a local SQLite database at `.shortform_projects/projects.sqlite3`, with a private copy of the normalized source video under `.shortform_projects/media/`. Candidate boundaries, Include/Reject decisions, transcript corrections, pipeline options, and references to rendered exports are preserved when the app closes. Use **Saved projects → Open / resume selected project** in the sidebar to reopen a draft without repeating Gemini analysis. Use **Save & close project** to release temporary preview files while keeping the project. The confirmed **Delete saved project** action removes the project record and its private source copy; previously rendered files in `output/` are not deleted.
+
+Project metadata and source media remain local to this working copy and can consume substantial disk space because the source is copied for durable resume. `.shortform_projects/` is excluded by `.gitignore`; do not commit its database or media. If you move/delete files in `output/`, the project may still contain historical artifact paths that no longer exist.
+
+See `docs/PHASE_3_PROJECT_PERSISTENCE.md` for verification status and limitations. The Streamlit interaction still requires a local smoke test in an environment with dependencies installed.
+
+
+## Multi-segment timeline editor (Phase 4)
+
+During candidate review, expand **Multi-segment timeline editor** to split a candidate into multiple source intervals, trim a selected piece, remove pieces, reorder output order, reset to the full candidate, and undo/redo changes. Timeline edits are non-destructive: the original file remains unchanged, while the renderer assembles the chosen intervals into a temporary montage and then runs the shared caption, reframing, audio and QC workflow. Each clip exports an `.edl.json` that maps final output timestamps to original source timestamps; SRT/VTT sidecars use that mapping so captions follow jump cuts and manually removed intervals. Timeline pieces are stored in the local project database and restored with saved projects.
+
+## Transcript-driven phrase cuts and waveform review (Phase 5)
+
+During candidate review, expand **Waveform & caption track** to inspect a cached, low-resolution relative RMS waveform and a source-timestamped caption table. The waveform is a visualization of amplitude only; it does not classify speech, emotion, or semantic events. Expand **Transcript editing: correct words or remove phrases** to correct cue text without shifting timestamps, or select timed transcript phrases to remove from the actual picture and audio. Phrase removal subtracts source intervals from the same timeline used by the renderer and EDL; the original source and original transcript remain unchanged. Use timeline **Undo** or **Reset to full clip** to restore removed material. Very short leftover fragments are discarded, and export-duration validation still applies. Waveform generation requires FFmpeg and is cached by source path, modification time, and selected interval.
+
+Every piece must be at least 0.25 seconds; retained material must total 8–90 seconds before final pacing, and overlapping source intervals are rejected to avoid accidentally duplicating dialogue. Reordering is permitted as a creator-controlled editorial choice, but the UI warns that changing source chronology can break setup/payoff or become misleading. Review the assembled preview and story evidence before publishing. The editor is integrated with the Streamlit review UI, but local interaction testing should be completed with dependencies installed; this execution environment could not run Streamlit itself.
+
+See `docs/PHASE_4_TIMELINE_EDITOR.md` for implementation, test coverage, and known limitations.
+
+
+## Interactive multitrack timeline (Phase 6)
+
+Inside candidate review, expand **Waveform & caption track** and use **Interactive multitrack editor**. The video lane shows retained ranges and removed gaps; the audio lane displays the cached relative RMS waveform; the captions lane shows source-timed cues; and the final lane shows the concatenation/output order. Drag the start/end handles to trim a piece, drag a piece body within the free source-time gap to shift it, and drag output-order blocks to rearrange the sequence. Changes are sent to Python with the current timeline revision, validated against candidate bounds and overlap rules, then committed through the existing Undo/Redo history.
+
+The widget is a repository-local HTML/SVG/JavaScript Streamlit component and adds no new package dependency. The original source stays unchanged; exports still use the canonical EDL to map final time back to source time and keep SRT/VTT synchronized. The waveform is only relative amplitude—not speech/emotion/event recognition. This environment's Python runtime did not include Streamlit or browser automation, so test the actual drag interactions locally before relying on them for a production export. See `docs/PHASE_6_MULTITRACK_TIMELINE.md` for the exact files, verification, and limitations.
+
+## Synchronized timeline playback preview (Phase 7)
+
+Inside **Waveform & caption track → Interactive multitrack editor**, choose **Build synchronized preview**. The app generates a low-resolution local MP4 for the current retained ranges and output order on demand; it does not call Gemini or upload the media. Play/pause updates a playhead across the video, waveform, caption, and output-order lanes. Clicking a kept source-time lane seeks to that source timestamp in the assembled preview; clicking the output-order lane seeks by final output time. A live caption readout follows the mapped source time. Any boundary/order change invalidates the prior preview signature so an old proxy is not presented as matching the current edit. Final export remains on the existing shared FFmpeg render/EDL path; the proxy is for review only. If the active Streamlit runtime cannot register a local media URL, the editor stays available and explains that preview playback is unavailable. See `docs/PHASE_7_SYNCED_TIMELINE_PREVIEW.md` for verification and limitations.

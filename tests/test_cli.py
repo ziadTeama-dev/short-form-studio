@@ -125,6 +125,14 @@ class TestMainOrchestration(unittest.TestCase):
         self.assertTrue(opts.source_has_burned_captions)
         self.assertEqual(opts.creator_brief["content_goal"], "balanced/automatic")
 
+    def test_visual_motion_discovery_can_be_opted_in_from_cli(self):
+        args = cli.build_arg_parser().parse_args([
+            "--url", "https://youtube.com/watch?v=x", "--api-key", "k",
+            "--visual-motion-analysis",
+        ])
+        options = cli._options_from_args(args)
+        assert options.visual_motion_analysis_enabled is True
+
     def test_creator_brief_options_flow_to_pipeline(self):
         args = cli.build_arg_parser().parse_args([
             "--url", "https://youtube.com/watch?v=x", "--api-key", "k",

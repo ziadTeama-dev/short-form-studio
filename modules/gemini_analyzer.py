@@ -21,10 +21,13 @@ from config import (
     AI_RETRY_BASE_SECONDS, ANALYSIS_CACHE_VERSION, MAX_CLIP_DURATION, MIN_CLIP_DURATION,
     PREFERRED_MAX_CLIP_DURATION, GEMINI_TIMEOUT, GEMINI_API_VERSION, AI_CRITIC_RETRIES,
     GEMINI_BACKGROUND_CRITIQUE, GEMINI_BACKGROUND_POLL_SECONDS, GEMINI_BACKGROUND_MAX_WAIT,
+    GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .platforms import get_platform_profile
 from .content_types import CONTENT_TYPES, weighted_virality
+from .story_integrity import repair_story_boundaries
+from .observability import log_event
 from .video_processor import sample_candidate_frames
 
 
@@ -101,11 +104,19 @@ class ViralSegment(BaseModel):
     keywords: list[str] = Field(default_factory=list, max_length=8)
     hashtags: list[str] = Field(default_factory=list, max_length=8)
     quality_verdict: str = Field(default="keep", pattern=r"^(keep|refine)$")
+    editorial_decision: Literal["KEEP", "REVIEW", "REJECT", "INSUFFICIENT_EVIDENCE"] = "KEEP"
     reframing_strategy: Literal["center", "smooth_face", "dynamic_face", "hybrid"] = "smooth_face"
     caption_preset: Literal["normal", "viral", "clean", "podcast", "cinematic", "high_energy"] = "viral"
     caption_layout: Literal["normal", "highlight_phrase", "rolling_words", "centered_word_pop", "single_active_word"] = "highlight_phrase"
     caption_reason: str = Field(default="Selected to match the clip content, pacing, tone, language, and visual energy.", min_length=3, max_length=240)
     reframing_reason: str = Field(default="Preserve the main subject with stable vertical framing.", min_length=3, max_length=220)
+    # These fields are written by deterministic post-critique validation, not trusted
+    # as AI-authored conclusions. Original boundaries make automatic changes reversible.
+    story_integrity_decision: Literal["KEEP", "REVIEW", "REJECT", "INSUFFICIENT_EVIDENCE"] = "REVIEW"
+    story_integrity_issues: list[str] = Field(default_factory=list, max_length=8)
+    boundary_repair_actions: list[str] = Field(default_factory=list, max_length=8)
+    original_start_time: float | None = Field(default=None, ge=0)
+    original_end_time: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -130,6 +141,9 @@ class ViralSegment(BaseModel):
         for key in ("keywords", "hashtags"):
             if isinstance(cleaned.get(key), list):
                 cleaned[key] = cleaned[key][:8]
+        for key, limit in (("story_integrity_issues", 120), ("boundary_repair_actions", 220)):
+            if isinstance(cleaned.get(key), list):
+                cleaned[key] = [str(item)[:limit] for item in cleaned[key][:8]]
         return cleaned
 
     @field_validator("start_time", "end_time")
@@ -141,7 +155,14 @@ class ViralSegment(BaseModel):
 
 
 class FinalAnalysis(BaseModel):
-    segments: list[ViralSegment] = Field(min_length=3, max_length=8)
+    # An entire source may legitimately yield no usable clips. Empty segments
+    # are a valid editorial outcome, not a schema failure that forces filler.
+    segments: list[ViralSegment] = Field(default_factory=list, max_length=8)
+    source_decision: Literal["KEEP", "REVIEW", "REJECT", "INSUFFICIENT_EVIDENCE"] = "KEEP"
+    decision_reason: str = Field(
+        default="No material source-level concern identified from the available evidence.",
+        min_length=2, max_length=400,
+    )
 
 
 def _analysis_cache_fingerprint() -> str:
@@ -267,6 +288,8 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
         )
         # Narrative completeness is a hard gate. A clip that is merely catchy
         # but leaves the viewer without the setup or payoff must never ship.
+        if seg.editorial_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
+            continue
         if not seg.story_complete or seg.story_completeness_score < 80:
             continue
         cleaned_curve: list[dict[str, float]] = []
@@ -327,10 +350,12 @@ def _candidate_text(candidates: list[Candidate], transcript: list[dict[str, Any]
         if len(after) > 260:
             after = after[:257].rsplit(" ", 1)[0] + "..."
         feature_text = ", ".join(f"{name}={value:.2f}" for name, value in c.signal_features)
+        event_text = "; ".join(c.event_evidence) if c.event_evidence else "[none detected / not analyzed]"
         lines.append(
             f"ID {c.candidate_id} | SOURCE={c.source_type} | CANDIDATE {c.start_time:.2f}-{c.end_time:.2f}s | "
             f"hook_hint={c.hook_hint:.2f} | density_hint={c.density_hint:.2f} | "
             f"local_signals={feature_text or '[not supplied]'}\n"
+            f"TIMESTAMPED AUDIO/VISUAL-SIGNAL EVIDENCE (heuristic only, not semantic detection): {event_text}\n"
             f"SETUP BUFFER (-10s): {before or '[none]'}\n"
             f"MAIN: {excerpt}\n"
             f"PAYOFF BUFFER (+15s): {after or '[none]'}"
@@ -429,6 +454,37 @@ def _progress(callback: Callable[[str, float], None] | None, message: str, fract
         callback(message, max(0.0, min(1.0, fraction)))
 
 
+def _gemini_http_status(exc: Exception) -> int | None:
+    """Extract an HTTP status from Google SDK errors and their string fallback."""
+    for obj in (exc, getattr(exc, "response", None)):
+        if obj is None:
+            continue
+        for name in ("status_code", "status", "code"):
+            value = getattr(obj, name, None)
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number in {400, 401, 403, 404, 408, 409, 429, 500, 502, 503, 504}:
+                return number
+    match = re.search(r"\b(429|500|502|503|504)\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
+def _gemini_retry_delay(exc: Exception, attempt: int) -> float:
+    """Bounded exponential backoff, honoring a numeric Retry-After when present."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        retry_after = headers.get("Retry-After") or headers.get("retry-after")
+        if retry_after is not None:
+            try:
+                return min(30.0, max(0.0, float(retry_after)))
+            except (TypeError, ValueError):
+                pass
+    return min(30.0, max(0.25, AI_RETRY_BASE_SECONDS * (2 ** attempt)))
+
+
 def _background_json(
     client: Any,
     model_name: str,
@@ -438,23 +494,50 @@ def _background_json(
     operation: str,
     progress_callback: Callable[[str, float], None] | None = None,
 ) -> Any:
-    """Run a long Gemini task asynchronously and poll its server-side interaction.
+    """Run a long Gemini task asynchronously with bounded transient-error retries.
 
-    Background execution removes the long-lived model request from the client
-    connection. The local process only performs short GET polls and can cancel
-    the interaction if the configured wall-clock budget is exceeded.
+    Creation retries only explicit retryable HTTP statuses. It deliberately does
+    not retry ambiguous connection timeouts, since the server may have accepted
+    the job even if its response was lost. Poll retries are safe because they use
+    an existing interaction ID. All waiting remains bounded by configured limits.
     """
-    interaction = client.interactions.create(
-        model=model_name,
-        input=input_parts,
-        background=True,
-        store=False,
-        response_format={
+    create_kwargs = {
+        "model": model_name,
+        "input": input_parts,
+        "background": True,
+        "store": False,
+        "response_format": {
             "type": "text",
             "mime_type": "application/json",
             "schema": _gemini_schema(schema),
         },
-    )
+    }
+    interaction = None
+    for attempt in range(GEMINI_BACKGROUND_START_RETRIES + 1):
+        try:
+            interaction = client.interactions.create(**create_kwargs)
+            break
+        except Exception as exc:
+            status_code = _gemini_http_status(exc)
+            retryable = status_code in {429, 500, 502, 503, 504}
+            if not retryable or attempt >= GEMINI_BACKGROUND_START_RETRIES:
+                attempts = attempt + 1
+                if retryable:
+                    raise RuntimeError(
+                        f"{operation} could not start after {attempts} attempts because Gemini "
+                        f"returned HTTP {status_code}. This is usually temporary service overload; "
+                        f"try again later. Details: {exc}"
+                    ) from exc
+                raise RuntimeError(f"{operation} could not start: {exc}") from exc
+            delay = _gemini_retry_delay(exc, attempt)
+            _progress(
+                progress_callback,
+                f"{operation}: Gemini returned HTTP {status_code}; retrying start "
+                f"in {delay:g}s (attempt {attempt + 2}/{GEMINI_BACKGROUND_START_RETRIES + 1})…",
+                0.58,
+            )
+            time.sleep(delay)
+
     interaction_id = getattr(interaction, "id", None)
     if not interaction_id:
         raise RuntimeError(f"{operation} did not return an interaction id.")
@@ -473,7 +556,33 @@ def _background_json(
                 f"(interaction {interaction_id})."
             )
 
-        current = client.interactions.get(id=interaction_id)
+        current = None
+        for poll_attempt in range(GEMINI_BACKGROUND_POLL_RETRIES + 1):
+            try:
+                current = client.interactions.get(id=interaction_id)
+                break
+            except Exception as exc:
+                status_code = _gemini_http_status(exc)
+                retryable = status_code in {429, 500, 502, 503, 504}
+                if not retryable or poll_attempt >= GEMINI_BACKGROUND_POLL_RETRIES:
+                    raise RuntimeError(
+                        f"{operation} could not check Gemini background job "
+                        f"{interaction_id} after {poll_attempt + 1} poll attempt(s): {exc}"
+                    ) from exc
+                delay = _gemini_retry_delay(exc, poll_attempt)
+                if time.monotonic() - started + delay >= GEMINI_BACKGROUND_MAX_WAIT:
+                    continue
+                _progress(
+                    progress_callback,
+                    f"{operation}: temporary HTTP {status_code} while checking Gemini job; "
+                    f"retrying in {delay:g}s…",
+                    min(0.74, 0.58 + (elapsed / max(1.0, GEMINI_BACKGROUND_MAX_WAIT)) * 0.12),
+                )
+                time.sleep(delay)
+
+        if current is None:
+            # Retry waits exceeded the remaining wall-clock budget.
+            continue
         status = str(getattr(current, "status", "unknown") or "unknown").lower()
         if status != last_status:
             _progress(
@@ -508,7 +617,16 @@ def _prefilter_candidates(
         return []
     if len(candidates) <= limit:
         return list(candidates)
-    ranked = sorted(candidates, key=lambda c: (0.55 * c.hook_hint + 0.45 * c.density_hint), reverse=True)
+    ranked = sorted(
+        candidates,
+        key=lambda c: (
+            0.48 * c.hook_hint
+            + 0.40 * c.density_hint
+            + 0.06 * max(0.0, min(1.0, dict(c.signal_features).get("audio_event_strength", 0.0)))
+            + 0.06 * max(0.0, min(1.0, dict(c.signal_features).get("visual_motion_strength", 0.0)))
+        ),
+        reverse=True,
+    )
     selected: list[Candidate] = []
     selected_ids: set[int] = set()
     goal = str((creator_brief or {}).get("content_goal", "")).casefold()
@@ -530,7 +648,7 @@ def _prefilter_candidates(
 
     if visual_intent:
         scene_candidates = sorted(
-            (c for c in candidates if c.source_type == "scene_change_proxy"),
+            (c for c in candidates if c.source_type != "transcript"),
             key=lambda c: (c.start_time, c.candidate_id),
         )
         proxy_quota = min(len(scene_candidates), max(1, min(4, max(2, limit // 6))))
@@ -664,6 +782,8 @@ def _build_analysis_cache_key(
     frame_count: int,
     shot_boundaries: list[float] | None,
     creator_brief: dict[str, Any] | None,
+    audio_events: list[dict[str, Any]] | None = None,
+    visual_events: list[dict[str, Any]] | None = None,
 ) -> str:
     """Fingerprint every known input that can affect candidate analysis."""
     if not video_id:
@@ -676,6 +796,26 @@ def _build_analysis_cache_key(
         "transcript": transcript_data,
         "frame_count": int(frame_count),
         "shot_boundaries": [round(float(value), 3) for value in (shot_boundaries or [])],
+        "audio_events": [
+            {
+                "type": str(event.get("event_type", "")),
+                "start": round(float(event.get("start_time", 0.0)), 3),
+                "end": round(float(event.get("end_time", 0.0)), 3),
+                "confidence": round(float(event.get("confidence", 0.0)), 3),
+                "provenance": str(event.get("provenance", "")),
+            }
+            for event in (audio_events or []) if isinstance(event, dict)
+        ],
+        "visual_events": [
+            {
+                "type": str(event.get("event_type", "")),
+                "start": round(float(event.get("start_time", 0.0)), 3),
+                "end": round(float(event.get("end_time", 0.0)), 3),
+                "confidence": round(float(event.get("confidence", 0.0)), 3),
+                "provenance": str(event.get("provenance", "")),
+            }
+            for event in (visual_events or []) if isinstance(event, dict)
+        ],
         "platform": platform_key,
         "model": model_name,
         "candidate_prefilter": AI_PREFILTER_CANDIDATES,
@@ -686,7 +826,8 @@ def _build_analysis_cache_key(
         "candidate_frame_max": AI_CANDIDATE_FRAME_MAX,
         "min_clip_duration": MIN_CLIP_DURATION,
         "max_clip_duration": MAX_CLIP_DURATION,
-        "visual_strategy": "candidate-evidence-v2",
+        "visual_strategy": "candidate-evidence-v3-multimodal-signals",
+        "story_integrity_strategy": "bounded-reversible-boundary-integrity-v1",
     }
     digest = hashlib.sha256(json.dumps(
         context, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
@@ -726,79 +867,52 @@ def _relevant_transcript(
 def _refine_boundaries(
     segments: list[ViralSegment], transcript: list[dict[str, Any]], duration: float
 ) -> list[ViralSegment]:
-    """Align boundaries to natural speech without letting context expansion run away.
+    """Apply bounded, explainable and reversible transcript-boundary repairs.
 
-    The previous implementation could absorb several nearby transcript cues on both
-    sides. That fixed mid-sentence cuts, but it could also turn a compact 45–60s clip
-    into an unnecessarily long 90–120s clip and weaken the opening. We now use small,
-    explicit expansion budgets: at most 8s before the AI start and 10s after the AI end.
+    Semantic completeness remains a model estimate. This pass only repairs known
+    timestamp cuts and reports uncertainty when transcript evidence is insufficient.
+    Original source boundaries and repair actions are persisted on each segment.
     """
-    cues: list[tuple[float, float, str]] = []
-    for e in transcript:
-        text = str(e.get("text", "")).strip()
-        if not text:
-            continue
-        try:
-            st = max(0.0, float(e.get("start", 0.0)))
-            dur = max(0.05, float(e.get("duration", 0.0)))
-        except (TypeError, ValueError):
-            continue
-        en = min(float(duration), st + dur)
-        if en > st:
-            cues.append((st, en, text))
-    cues.sort(key=lambda x: x[0])
-    if not cues:
-        return segments
-
+    repaired: list[ViralSegment] = []
     for seg in segments:
-        ai_start = max(0.0, float(seg.start_time))
-        ai_end = min(float(duration), float(seg.end_time))
-        start, end = ai_start, ai_end
-
-        # Complete a cue only when doing so needs a small adjustment. This fixes
-        # truncations such as ending after “we all” without dragging in a large setup.
-        containing_start = next((c for c in cues if c[0] < start < c[1]), None)
-        if containing_start and start - containing_start[0] <= 2.5:
-            start = containing_start[0]
-
-        containing_end = next((c for c in cues if c[0] < end < c[1]), None)
-        if containing_end and containing_end[1] - end <= 3.0:
-            end = containing_end[1]
-
-        # Small context expansion only. The AI is responsible for selecting the
-        # semantic story start/end; renderer-side expansion is just boundary hygiene.
-        if ai_start - start > 8.0:
-            start = max(ai_start - 8.0, start)
-        if end - ai_end > 10.0:
-            end = min(ai_end + 10.0, end)
-
-        # Absorb at most one adjacent cue when the gap is tiny and the preferred
-        # compactness budget is not exceeded. This keeps the opening understandable
-        # without turning every clip into a long lecture.
-        for cue_start, cue_end, _text in cues:
-            if cue_end <= start and start - cue_end <= 0.6 and start - cue_start <= 2.5:
-                if end - cue_start <= PREFERRED_MAX_CLIP_DURATION:
-                    start = cue_start
-                break
-        for cue_start, cue_end, _text in cues:
-            if cue_start >= end and cue_start - end <= 0.6 and cue_end - start <= PREFERRED_MAX_CLIP_DURATION:
-                end = cue_end
-                break
-
-        if end - start > MAX_CLIP_DURATION:
-            # Preserve the AI-selected ending/payoff and trim excess leading context.
-            start = max(0.0, end - MAX_CLIP_DURATION)
-            # Prefer a cue boundary at/after the calculated start, not before it,
-            # so we never grow the clip again while trying to align it.
-            next_boundary = next((c[0] for c in cues if c[0] >= start), None)
-            if next_boundary is not None and next_boundary < end:
-                start = next_boundary
-
-        if start < end:
-            seg.start_time = round(start, 2)
-            seg.end_time = round(end, 2)
-
-    return _normalize_segments(segments, duration)
+        current_start = float(seg.start_time)
+        current_end = float(seg.end_time)
+        # Preserve the first AI-authored boundaries even if a segment is inspected
+        # more than once. A user may reverse a repair by restoring these values.
+        original_start = seg.original_start_time if seg.original_start_time is not None else current_start
+        original_end = seg.original_end_time if seg.original_end_time is not None else current_end
+        report = repair_story_boundaries(
+            current_start, current_end, transcript, duration,
+            max_duration=MAX_CLIP_DURATION, min_duration=MIN_CLIP_DURATION,
+            max_start_expansion=2.5, max_end_expansion=3.0,
+            original_start_time=original_start, original_end_time=original_end,
+            story_complete=bool(seg.story_complete),
+            story_completeness_score=int(seg.story_completeness_score),
+            opening_evidence=seg.opening_evidence, setup_evidence=seg.setup_evidence,
+            payoff_evidence=seg.payoff_evidence,
+        )
+        seg.original_start_time = round(float(original_start), 2)
+        seg.original_end_time = round(float(original_end), 2)
+        seg.start_time = report.repaired_start
+        seg.end_time = report.repaired_end
+        seg.story_integrity_decision = report.decision
+        seg.story_integrity_issues = report.issues[:8]
+        seg.boundary_repair_actions = report.repair_actions[:8]
+        if report.decision == "REVIEW" and seg.editorial_decision == "KEEP":
+            seg.editorial_decision = "REVIEW"
+        elif report.decision == "REJECT":
+            seg.editorial_decision = "REJECT"
+        if report.changed or report.issues:
+            log_event(
+                "story_integrity_validation",
+                candidate_id=int(seg.source_candidate_id),
+                original_start=round(float(original_start), 3),
+                original_end=round(float(original_end), 3),
+                repaired_start=report.repaired_start, repaired_end=report.repaired_end,
+                decision=report.decision, issues=report.issues, repairs=report.repair_actions,
+            )
+        repaired.append(seg)
+    return _normalize_segments(repaired, duration)
 
 
 def _estimate_motion_level(frame_paths: list[str | Path] | None) -> float:
@@ -1081,14 +1195,14 @@ def _ensure_scene_proxy_coverage(
     """Keep a small, time-spread scene-proxy quota for the final multimodal critic."""
     result = list(shortlisted[:max_size])
     proxy_pool = sorted(
-        (candidate for candidate in candidates if candidate.source_type == "scene_change_proxy"),
+        (candidate for candidate in candidates if candidate.source_type != "transcript"),
         key=lambda candidate: (candidate.start_time, candidate.candidate_id),
     )
     target = min(max(0, int(minimum)), len(proxy_pool))
     if len(proxy_pool) > target > 0:
         positions = [round(i * (len(proxy_pool) - 1) / max(1, target - 1)) for i in range(target)]
         proxy_pool = [proxy_pool[position] for position in positions]
-    current_proxy_ids = {c.candidate_id for c in result if c.source_type == "scene_change_proxy"}
+    current_proxy_ids = {c.candidate_id for c in result if c.source_type != "transcript"}
     target = min(max(target, len(current_proxy_ids)), len(proxy_pool) + len(current_proxy_ids))
     present_ids = {c.candidate_id for c in result}
     for candidate in proxy_pool:
@@ -1137,7 +1251,7 @@ def _visual_first_shortlist(candidates: list[Candidate], max_size: int = 15, sce
         positions = [round(index * (len(pool) - 1) / (count - 1)) for index in range(count)]
         return [pool[position] for position in positions]
 
-    proxies = [candidate for candidate in chronological if candidate.source_type == "scene_change_proxy"]
+    proxies = [candidate for candidate in chronological if candidate.source_type != "transcript"]
     for candidate in spread(proxies, min(limit, max(0, min(int(scene_quota), len(proxies))))):
         if candidate.candidate_id not in selected_ids:
             selected.append(candidate)
@@ -1165,8 +1279,8 @@ def _frame_sampling_candidates(
     limit = max(0, int(max_candidates))
     if limit == 0:
         return []
-    ranked_transcript = [c for c in shortlisted if c.source_type != "scene_change_proxy"]
-    scene_proxies = [c for c in shortlisted if c.source_type == "scene_change_proxy"]
+    ranked_transcript = [c for c in shortlisted if c.source_type == "transcript"]
+    scene_proxies = [c for c in shortlisted if c.source_type != "transcript"]
     desired_scene = min(limit, max(0, int(scene_proxy_quota)), len(scene_proxies))
     selected = ranked_transcript[: limit - desired_scene]
     selected_ids = {c.candidate_id for c in selected}
@@ -1227,6 +1341,8 @@ def analyze_transcript(
     creator_brief: dict[str, Any] | None = None,
     video_path: str | Path | None = None,
     candidate_frame_dir: str | Path | None = None,
+    audio_events: list[dict[str, Any]] | None = None,
+    visual_events: list[dict[str, Any]] | None = None,
 ) -> list[ViralSegment]:
     """Run candidate generation → scoring → AI critic/refinement."""
     if not api_key:
@@ -1247,6 +1363,8 @@ def analyze_transcript(
         frame_count=len(frame_paths or []),
         shot_boundaries=shot_boundaries,
         creator_brief=normalized_brief,
+        audio_events=audio_events,
+        visual_events=visual_events,
     )
     if cache_root and cache_key:
         path = _analysis_cache_path(cache_root, cache_key)
@@ -1264,12 +1382,14 @@ def analyze_transcript(
         max_duration=MAX_CLIP_DURATION,
         video_duration=video_duration,
         shot_boundaries=shot_boundaries,
+        audio_events=audio_events,
+        visual_events=visual_events,
     )
     if len(candidates) < 3:
         if transcript_data:
-            message = "Could not generate enough candidate moments from the transcript."
+            message = "Insufficient evidence: could not generate three distinct candidate moments from the available transcript and shot boundaries. Try a longer source."
         else:
-            message = "Could not generate enough candidate windows; provide a transcript or enable/provide shot-boundary evidence."
+            message = "Insufficient visual evidence: too few distinct scene windows were detected to judge this source reliably. Try a longer video with more usable visual variation. No filler clips were created."
         raise RuntimeError(message)
     original_candidate_count = len(candidates)
     candidates = _prefilter_candidates(candidates, AI_PREFILTER_CANDIDATES, creator_brief=normalized_brief)
@@ -1288,8 +1408,8 @@ def analyze_transcript(
     shot_context = _shot_context_text(candidates, shot_boundaries)
 
     has_meaningful_transcript = len(re.findall(r"[^\W_]", transcript_text, flags=re.UNICODE)) >= 12
-    scene_proxy_count = sum(candidate.source_type == "scene_change_proxy" for candidate in candidates)
-    visual_first_mode = bool(scene_proxy_count and not has_meaningful_transcript)
+    proxy_count = sum(candidate.source_type != "transcript" for candidate in candidates)
+    visual_first_mode = bool(proxy_count and not has_meaningful_transcript)
 
     rank_prompt = f"""
 You are a senior short-form content editor. Rank candidate moments from a long-form YouTube video.
@@ -1317,6 +1437,8 @@ Prioritize:
 - information density
 - avoid repetition and weak endings
 - visual potential is UNKNOWN in this text-first pass; do not infer what a candidate looks like from source-wide frames
+- acoustic energy events are numeric signal heuristics only; a spike is NOT proof of laughter, cheering, excitement, an impact, or any semantic cause
+- optical-flow motion events are sparse visual heuristics only; a motion spike is NOT proof of a specific action, object interaction, reaction, or gameplay event
 
 Score each candidate on these editorial-estimate dimensions from 1–100:
 hook, retention, emotion, value, visual, context, shareability, curiosity,
@@ -1339,7 +1461,7 @@ PLATFORM GUIDANCE: {profile.ai_guidance}
 VISUAL SHOT ANALYSIS:
 {shot_context}
 
-TEXT-FIRST DISCOVERY PASS: global overview frames are deliberately withheld from this candidate-ranking request because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. Do not make candidate-specific visual claims during this pass.
+TEXT-FIRST DISCOVERY PASS: global overview frames are deliberately withheld from this candidate-ranking request because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. Do not make candidate-specific visual claims during this pass. Any audio or optical-flow event in candidate notes is a numeric heuristic with unknown cause, not laughter/emotion/action/event classification.
 
 CANDIDATES WITH NARRATIVE BUFFERS:
 {_candidate_text(candidates, transcript_data)}
@@ -1421,7 +1543,7 @@ Do not make candidate-specific face, speaker, action, or composition claims in t
 
     critic_prompt = f"""
 You are the final quality-control editor for short-form clips.
-Review the shortlisted candidates below and output the best 3–8 final clips.
+Review the shortlisted candidates and output 0–8 publishable clips. It is valid and preferred to return an empty list when none meets the quality gate. Do not fill a quota with weak moments.
 
 CREATOR BRIEF:
 {_creator_brief_text(normalized_brief)}
@@ -1466,6 +1588,8 @@ For each final clip:
 27. Return opening_evidence with the real in-source opening line/event and source timestamp; do not quote text that is not in the transcript.
 28. Return setup_evidence and payoff_evidence, each grounded in source text/event and timestamp. If a component is absent, say so instead of fabricating it.
 29. Return uncertainty_note describing a concrete weakness, ASR ambiguity, missing visual evidence, or "No material uncertainty identified from available evidence". Scores are editorial estimates, not measured performance.
+30. Set editorial_decision to KEEP for usable clips, REVIEW for a usable-but-uncertain clip needing human attention, REJECT for a moment that fails quality/story integrity, or INSUFFICIENT_EVIDENCE when available source evidence cannot support a reliable judgement.
+31. At the top level, set source_decision to KEEP when useful clips exist, REVIEW when clips exist but need human judgement, REJECT when the source has no suitable publishable moments, or INSUFFICIENT_EVIDENCE when it cannot be judged reliably. Put a concrete, actionable explanation in decision_reason. An empty segments array is valid and encouraged when appropriate.
 
 OUTPUT PACKAGING:
 - title: concise platform-appropriate title
@@ -1534,22 +1658,31 @@ Use the timestamped transcript context and buffers as the source of truth. You m
             retries=AI_CRITIC_RETRIES,
             operation="Gemini final critique",
         )
+    # Source rejection is a legitimate result. Do not synthesize or backfill
+    # clips merely to reach a quota when the editor rejects the full source.
+    if final.source_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
+        reason = str(final.decision_reason or "No publishable moments were verified.").strip()
+        raise RuntimeError(f"Source decision {final.source_decision}: {reason}")
+    if final.source_decision == "REVIEW":
+        for segment in final.segments:
+            if segment.editorial_decision == "KEEP":
+                segment.editorial_decision = "REVIEW"
+
     # Keep only outputs whose claimed candidate ID maps to a shortlist window and
     # whose actual time interval overlaps that window. This prevents cross-wired
     # IDs/timestamps from silently reaching the editor or export manifest.
     final.segments = _validate_source_candidate_mapping(final.segments, shortlisted)
     _apply_visual_evidence_constraints(final.segments, candidate_frame_evidence, shortlisted)
-    if len(final.segments) < 3:
-        raise RuntimeError(
-            "Gemini returned fewer than 3 clips with verifiable source-candidate IDs and overlapping timestamps. "
-            "Review the model output/brief and retry; no unverified clip was silently published."
-        )
+    if not final.segments:
+        reason = str(final.decision_reason or "No shortlisted moment passed the quality gate.").strip()
+        raise RuntimeError(f"No publishable clips found. {reason}")
     _progress(progress_callback, "AI critique complete; validating story completeness and boundaries…", 0.76)
     normalized = _refine_boundaries(final.segments, transcript_data, video_duration)
     _progress(progress_callback, f"Final validation complete: {len(normalized)} complete-story clips survived…", 0.90)
 
-    if len(normalized) < 3:
-        raise RuntimeError("Gemini returned fewer than 3 high-quality clips after refinement.")
+    if not normalized:
+        reason = str(final.decision_reason or "No moment survived story-integrity and boundary validation.").strip()
+        raise RuntimeError(f"No publishable clips survived final validation. {reason}")
 
     if cache_root and cache_key:
         _write_analysis_cache(_analysis_cache_path(cache_root, cache_key), normalized)

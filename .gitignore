@@ -9,3 +9,8 @@ temp/*
 output/*
 !temp/.gitkeep
 !output/.gitkeep
+
+# Local resumable projects and SQLite files (media can be large/private)
+.shortform_projects/
+*.sqlite3-wal
+*.sqlite3-shm
