@@ -15,6 +15,7 @@ import streamlit as st
 from config import (
     CAPTIONS_ENABLED_BY_DEFAULT,
     CLEAN_AUDIO_BY_DEFAULT,
+    GEMINI_AGENTIC_VIDEO_ENABLED_DEFAULT,
     DEFAULT_GEMINI_MODEL,
     EXPORT_SUBTITLES_BY_DEFAULT,
     EXPORT_THUMBNAIL_BY_DEFAULT,
@@ -422,7 +423,7 @@ with st.expander("Privacy: what is sent to Gemini?", expanded=True):
     ai_consent = st.checkbox("I understand and consent to sending transcript text and sampled frames to Google Gemini for this analysis.", key="gemini_data_consent")
     agentic_video_enabled = st.checkbox(
         "Enable Agentic Video Understanding (optional)",
-        value=False,
+        value=GEMINI_AGENTIC_VIDEO_ENABLED_DEFAULT,
         help="Uploads the complete source video, including audio, to Gemini for targeted video inspection. This is separate from transcript/frame analysis.",
     )
     agentic_video_consent = False
