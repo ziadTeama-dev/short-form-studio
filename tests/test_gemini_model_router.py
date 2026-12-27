@@ -158,3 +158,27 @@ def test_last_successful_model_is_persisted_without_credentials(tmp_path):
 
 def test_status_parser_reads_status_from_message():
     assert gmr._status_code(HttpError(503, "service unavailable")) == 503
+
+
+def test_fail_soft_optional_stage_can_reset_failed_model_circuit_breakers(monkeypatch):
+    fast_router(monkeypatch)
+    router = gmr.GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+    router.record_failure(
+        "gemini-primary",
+        HttpError(503, "The model is currently experiencing high demand"),
+        operation="optional Agentic Video review",
+    )
+    router.record_failure(
+        "gemini-fallback",
+        HttpError(503, "The model is currently experiencing high demand"),
+        operation="optional Agentic Video review",
+    )
+
+    assert router.models_for_request() == []
+
+    router.reset_failed_models()
+
+    assert router.models_for_request() == ["gemini-primary", "gemini-fallback"]
