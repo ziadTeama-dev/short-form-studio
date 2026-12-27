@@ -48,8 +48,8 @@ def is_model_failover_error(exc: Exception) -> bool:
         global_limit_markers = (
             "per day", "per_day", "daily limit", "daily quota",
             "spend cap", "billing", "prepay", "pre-paid", "payment",
-            "insufficient funds", "quota exceeded", "project quota",
-            "account quota",
+            "insufficient funds", "daily requests", "per_day", "per day",
+            "project daily quota", "account quota",
         )
         if any(marker in message for marker in global_limit_markers):
             return False
@@ -57,7 +57,8 @@ def is_model_failover_error(exc: Exception) -> bool:
             "high demand", "temporarily overloaded", "rate limit",
             "rate-limit", "too many requests", "requests per minute",
             "tokens per minute", "requests_per_minute", "tokens_per_minute",
-            "rpm", "tpm",
+            "quota exceeded for quota metric", "quota exceeded for metric",
+            "per_minute", "per minute", "per second", "rpm", "tpm",
         )
         return any(marker in message for marker in rate_limit_markers)
 
