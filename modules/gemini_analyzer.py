@@ -25,8 +25,10 @@ from config import (
     GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
     GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING, GEMINI_RANK_TIMEOUT,
+    GEMINI_FALLBACK_MODELS, GEMINI_EXTRA_FALLBACK_MODELS,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
+from .gemini_model_router import GeminiModelRouter, is_model_failover_error
 from .platforms import get_platform_profile
 from .content_types import CONTENT_TYPES, weighted_virality
 from .story_integrity import repair_story_boundaries
@@ -210,6 +212,7 @@ def _analysis_cache_fingerprint() -> str:
         Path(__file__),
         Path(__file__).with_name("candidate_engine.py"),
         Path(__file__).with_name("video_processor.py"),
+        Path(__file__).with_name("gemini_model_router.py"),
     ):
         try:
             digest.update(source_path.name.encode("utf-8"))
@@ -231,6 +234,7 @@ def _analysis_cache_fingerprint() -> str:
         "agentic_timeout": GEMINI_AGENTIC_TIMEOUT,
         "agentic_min_video_seconds": GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
         "agentic_max_new_candidates": GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
+        "gemini_fallback_models": [*GEMINI_FALLBACK_MODELS, *GEMINI_EXTRA_FALLBACK_MODELS],
     }, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()[:16]
 
@@ -333,6 +337,7 @@ def _run_candidate_ranking(
     *,
     cache_path: Path | None = None,
     progress_callback: Callable[[str, float], None] | None = None,
+    model_router: GeminiModelRouter | None = None,
 ) -> CandidateRanking:
     """Rank candidates in background mode and reuse a successful ranking on retry."""
     if cache_path is not None:
@@ -341,12 +346,15 @@ def _run_candidate_ranking(
             _progress(progress_callback, "Restored Gemini candidate ranking from the local stage cache…", 0.48)
             return cached
 
+    checkpoint_path = cache_path.with_suffix(".interaction.json") if cache_path is not None else None
     if GEMINI_BACKGROUND_RANKING:
         try:
             ranking = _background_json(
                 client, model_name, input_parts, CandidateRanking,
                 operation="Gemini candidate ranking",
                 progress_callback=progress_callback,
+                model_router=model_router,
+                checkpoint_path=checkpoint_path,
             )
         except Exception as exc:
             if not _background_mode_unsupported(exc):
@@ -360,18 +368,21 @@ def _run_candidate_ranking(
                 client, model_name, input_parts, CandidateRanking,
                 retries=AI_RANK_RETRIES,
                 operation="Gemini candidate ranking",
+                model_router=model_router,
+                progress_callback=progress_callback,
             )
     else:
         ranking = _call_json(
             client, model_name, input_parts, CandidateRanking,
             retries=AI_RANK_RETRIES,
             operation="Gemini candidate ranking",
+            model_router=model_router,
+            progress_callback=progress_callback,
         )
 
     if cache_path is not None:
         _write_stage_cache(cache_path, ranking, stage="candidate_ranking")
     return ranking
-
 
 def _write_analysis_cache(path: Path, segments: list[ViralSegment]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -607,27 +618,41 @@ def _call_json(
     *,
     retries: int = AI_RANK_RETRIES,
     operation: str = "AI request",
+    model_router: GeminiModelRouter | None = None,
+    progress_callback: Callable[[str, float], None] | None = None,
 ) -> Any:
-    """Call Gemini with bounded retries for transient failures, never retrying 4xx validation errors."""
+    """Call Gemini with bounded retries and optional same-job model failover."""
+    response_format = {
+        "type": "text",
+        "mime_type": "application/json",
+        "schema": _gemini_schema(schema),
+    }
+
+    def request(selected_model: str) -> Any:
+        interaction = client.interactions.create(
+            model=selected_model,
+            input=input_parts,
+            store=False,
+            response_format=response_format,
+        )
+        return schema.model_validate_json(_interaction_text(interaction))
+
+    if model_router is not None:
+        return model_router.execute(
+            operation=operation,
+            request=request,
+            retries=retries,
+            progress_callback=progress_callback,
+            requested_model=model_name,
+        )
+
     last_error: Exception | None = None
     for attempt in range(max(0, retries) + 1):
         try:
-            interaction = client.interactions.create(
-                model=model_name,
-                input=input_parts,
-                store=False,
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": _gemini_schema(schema),
-                },
-            )
-            return schema.model_validate_json(_interaction_text(interaction))
+            return request(model_name)
         except Exception as exc:
             last_error = exc
             message = str(exc).lower()
-            # 400/invalid_argument and Pydantic/schema errors are deterministic; retrying
-            # them only wastes time. Retry transient overload/rate-limit/network failures.
             transient = any(token in message for token in (
                 "429", "rate limit", "resource exhausted", "503", "unavailable",
                 "502", "504", "deadline", "timed out", "timeout", "connection",
@@ -638,8 +663,6 @@ def _call_json(
             time.sleep(AI_RETRY_BASE_SECONDS * (2 ** attempt))
     raise RuntimeError(f"{operation} failed after retries: {last_error}") from last_error
 
-
-
 def _agentic_video_review(
     *,
     api_key: str,
@@ -648,6 +671,7 @@ def _agentic_video_review(
     candidates: list[Candidate],
     video_duration: float,
     progress_callback: Callable[[str, float], None] | None = None,
+    model_router: GeminiModelRouter | None = None,
 ) -> AgenticVideoReview | None:
     """Upload and inspect the full video in Agentic mode; fail soft to regular analysis."""
     source = Path(video_path)
@@ -728,25 +752,41 @@ SUPPLIED CANDIDATE WINDOWS:
 """.strip()
 
         _progress(progress_callback, "Inspecting candidate windows and searching for missed moments with Gemini Agentic Video…", 0.30)
-        interaction = client.interactions.create(
-            model=model_name,
-            input=[
-                {
-                    "type": "video",
-                    "uri": uploaded.uri,
-                    "mime_type": getattr(uploaded, "mime_type", None) or "video/mp4",
-                    "processing": "agentic",
-                },
-                {"type": "text", "text": prompt},
-            ],
-            store=False,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _gemini_schema(AgenticVideoReview),
+        agentic_parts = [
+            {
+                "type": "video",
+                "uri": uploaded.uri,
+                "mime_type": getattr(uploaded, "mime_type", None) or "video/mp4",
+                "processing": "agentic",
             },
-        )
-        review = AgenticVideoReview.model_validate_json(_interaction_text(interaction))
+            {"type": "text", "text": prompt},
+        ]
+        agentic_response_format = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": _gemini_schema(AgenticVideoReview),
+        }
+
+        def inspect_with_model(selected_model: str) -> AgenticVideoReview:
+            interaction = client.interactions.create(
+                model=selected_model,
+                input=agentic_parts,
+                store=False,
+                response_format=agentic_response_format,
+            )
+            return AgenticVideoReview.model_validate_json(_interaction_text(interaction))
+
+        if model_router is not None:
+            review = model_router.execute(
+                operation="Gemini Agentic Video review",
+                request=inspect_with_model,
+                retries=AI_RANK_RETRIES,
+                progress_callback=progress_callback,
+                requested_model=model_name,
+            )
+            model_name = model_router.active_model
+        else:
+            review = inspect_with_model(model_name)
         review.candidate_observations = _verified_agentic_observations(
             review.candidate_observations, candidates,
         )
@@ -943,7 +983,7 @@ def _gemini_http_status(exc: Exception) -> int | None:
                 continue
             if number in {400, 401, 403, 404, 408, 409, 429, 500, 502, 503, 504}:
                 return number
-    match = re.search(r"\b(429|500|502|503|504)\b", str(exc))
+    match = re.search(r"\b(400|401|403|404|408|409|429|500|502|503|504)\b", str(exc))
     return int(match.group(1)) if match else None
 
 
@@ -961,7 +1001,51 @@ def _gemini_retry_delay(exc: Exception, attempt: int) -> float:
     return min(30.0, max(0.25, AI_RETRY_BASE_SECONDS * (2 ** attempt)))
 
 
-def _background_json(
+class _GeminiBackgroundJobPending(RuntimeError):
+    """An accepted background interaction is still active or cannot be polled.
+
+    Its interaction ID is checkpointed. Never submit a duplicate request on
+    another model until the same job reaches a terminal state.
+    """
+
+
+def _write_interaction_checkpoint(path: Path | None, *, model_name: str, interaction_id: str, operation: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.stem}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps({
+                "model_name": model_name,
+                "interaction_id": interaction_id,
+                "operation": operation,
+            }, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read_interaction_checkpoint(path: Path | None, *, operation: str) -> dict[str, str] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        model = str(payload.get("model_name") or "").strip()
+        interaction_id = str(payload.get("interaction_id") or "").strip()
+        saved_operation = str(payload.get("operation") or "").strip()
+        if model and interaction_id and saved_operation == operation:
+            return {"model_name": model, "interaction_id": interaction_id}
+    except (OSError, ValueError, TypeError):
+        pass
+    path.unlink(missing_ok=True)
+    log_event("gemini_interaction_checkpoint_invalid", operation=operation, checkpoint=str(path))
+    return None
+
+
+def _background_json_for_model(
     client: Any,
     model_name: str,
     input_parts: list[dict[str, Any]],
@@ -969,67 +1053,81 @@ def _background_json(
     *,
     operation: str,
     progress_callback: Callable[[str, float], None] | None = None,
+    checkpoint_path: Path | None = None,
 ) -> Any:
-    """Run a long Gemini task asynchronously with bounded transient-error retries.
+    """Create or resume one background interaction for a given model."""
+    checkpoint = _read_interaction_checkpoint(checkpoint_path, operation=operation)
+    interaction_id = None
+    if checkpoint and checkpoint["model_name"] == model_name:
+        interaction_id = checkpoint["interaction_id"]
+        _progress(
+            progress_callback,
+            f"{operation}: resuming existing Gemini job {interaction_id} on {model_name}…",
+            0.58,
+        )
+    elif checkpoint_path is not None and checkpoint_path.exists():
+        raise _GeminiBackgroundJobPending(
+            f"{operation} has an active background interaction on "
+            f"{checkpoint['model_name'] if checkpoint else 'an unknown model'}; resume it first."
+        )
 
-    Creation retries only explicit retryable HTTP statuses. It deliberately does
-    not retry ambiguous connection timeouts, since the server may have accepted
-    the job even if its response was lost. Poll retries are safe because they use
-    an existing interaction ID. All waiting remains bounded by configured limits.
-    """
-    create_kwargs = {
-        "model": model_name,
-        "input": input_parts,
-        "background": True,
-        "store": False,
-        "response_format": {
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": _gemini_schema(schema),
-        },
-    }
-    interaction = None
-    for attempt in range(GEMINI_BACKGROUND_START_RETRIES + 1):
-        try:
-            interaction = client.interactions.create(**create_kwargs)
-            break
-        except Exception as exc:
-            status_code = _gemini_http_status(exc)
-            retryable = status_code in {429, 500, 502, 503, 504}
-            if not retryable or attempt >= GEMINI_BACKGROUND_START_RETRIES:
-                attempts = attempt + 1
-                if retryable:
-                    raise RuntimeError(
-                        f"{operation} could not start after {attempts} attempts because Gemini "
-                        f"returned HTTP {status_code}. This is usually temporary service overload; "
-                        f"try again later. Details: {exc}"
-                    ) from exc
-                raise RuntimeError(f"{operation} could not start: {exc}") from exc
-            delay = _gemini_retry_delay(exc, attempt)
-            _progress(
-                progress_callback,
-                f"{operation}: Gemini returned HTTP {status_code}; retrying start "
-                f"in {delay:g}s (attempt {attempt + 2}/{GEMINI_BACKGROUND_START_RETRIES + 1})…",
-                0.58,
-            )
-            time.sleep(delay)
-
-    interaction_id = getattr(interaction, "id", None)
     if not interaction_id:
-        raise RuntimeError(f"{operation} did not return an interaction id.")
+        create_kwargs = {
+            "model": model_name,
+            "input": input_parts,
+            "background": True,
+            "store": False,
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _gemini_schema(schema),
+            },
+        }
+        interaction = None
+        for attempt in range(GEMINI_BACKGROUND_START_RETRIES + 1):
+            try:
+                interaction = client.interactions.create(**create_kwargs)
+                break
+            except Exception as exc:
+                status_code = _gemini_http_status(exc)
+                failover_error = is_model_failover_error(exc)
+                retryable = failover_error and status_code not in {400, 404}
+                if not retryable or attempt >= GEMINI_BACKGROUND_START_RETRIES:
+                    attempts = attempt + 1
+                    if failover_error:
+                        raise RuntimeError(
+                            f"{operation} could not start on {model_name} after {attempts} "
+                            f"attempts because Gemini returned HTTP {status_code or 'model unavailable'}. "
+                            f"Details: {exc}"
+                        ) from exc
+                    raise RuntimeError(f"{operation} could not start on {model_name}: {exc}") from exc
+                delay = _gemini_retry_delay(exc, attempt)
+                _progress(
+                    progress_callback,
+                    f"{operation}: Gemini returned HTTP {status_code}; retrying start "
+                    f"in {delay:g}s (attempt {attempt + 2}/{GEMINI_BACKGROUND_START_RETRIES + 1})…",
+                    0.58,
+                )
+                time.sleep(delay)
+
+        interaction_id = getattr(interaction, "id", None)
+        if not interaction_id:
+            raise RuntimeError(f"{operation} did not return an interaction id.")
+        _write_interaction_checkpoint(
+            checkpoint_path,
+            model_name=model_name,
+            interaction_id=str(interaction_id),
+            operation=operation,
+        )
 
     started = time.monotonic()
     last_status = None
     while True:
         elapsed = time.monotonic() - started
         if elapsed > GEMINI_BACKGROUND_MAX_WAIT:
-            try:
-                client.interactions.cancel(id=interaction_id)
-            except Exception:
-                pass
             raise TimeoutError(
-                f"{operation} exceeded background wait limit of {GEMINI_BACKGROUND_MAX_WAIT}s "
-                f"(interaction {interaction_id})."
+                f"{operation} exceeded the background wait limit of {GEMINI_BACKGROUND_MAX_WAIT}s "
+                f"for interaction {interaction_id}. The job ID was saved; rerun to resume polling."
             )
 
         current = None
@@ -1039,25 +1137,31 @@ def _background_json(
                 break
             except Exception as exc:
                 status_code = _gemini_http_status(exc)
-                retryable = status_code in {429, 500, 502, 503, 504}
-                if not retryable or poll_attempt >= GEMINI_BACKGROUND_POLL_RETRIES:
+                failover_error = is_model_failover_error(exc)
+                retryable = failover_error and status_code not in {400, 404}
+                if not retryable:
                     raise RuntimeError(
-                        f"{operation} could not check Gemini background job "
-                        f"{interaction_id} after {poll_attempt + 1} poll attempt(s): {exc}"
+                        f"{operation} could not check existing Gemini background job "
+                        f"{interaction_id}: {exc}"
+                    ) from exc
+                if poll_attempt >= GEMINI_BACKGROUND_POLL_RETRIES:
+                    raise _GeminiBackgroundJobPending(
+                        f"{operation} could not poll existing interaction {interaction_id} "
+                        f"after {poll_attempt + 1} attempts (HTTP {status_code}). "
+                        "The interaction ID was preserved; rerun to resume this same job."
                     ) from exc
                 delay = _gemini_retry_delay(exc, poll_attempt)
                 if time.monotonic() - started + delay >= GEMINI_BACKGROUND_MAX_WAIT:
                     continue
                 _progress(
                     progress_callback,
-                    f"{operation}: temporary HTTP {status_code} while checking Gemini job; "
+                    f"{operation}: temporary HTTP {status_code} while polling existing job; "
                     f"retrying in {delay:g}s…",
                     min(0.74, 0.58 + (elapsed / max(1.0, GEMINI_BACKGROUND_MAX_WAIT)) * 0.12),
                 )
                 time.sleep(delay)
 
         if current is None:
-            # Retry waits exceeded the remaining wall-clock budget.
             continue
         status = str(getattr(current, "status", "unknown") or "unknown").lower()
         if status != last_status:
@@ -1069,13 +1173,73 @@ def _background_json(
             last_status = status
 
         if status == "completed":
-            return schema.model_validate_json(_interaction_text(current))
+            result = schema.model_validate_json(_interaction_text(current))
+            if checkpoint_path is not None:
+                checkpoint_path.unlink(missing_ok=True)
+            return result
         if status in {"failed", "cancelled", "canceled"}:
+            if checkpoint_path is not None:
+                checkpoint_path.unlink(missing_ok=True)
             error = getattr(current, "error", None) or "no error details returned"
-            raise RuntimeError(f"{operation} ended with status={status}: {error}")
+            raise RuntimeError(
+                f"{operation} ended with status={status} on {model_name}: {error}"
+            )
 
         time.sleep(max(0.5, GEMINI_BACKGROUND_POLL_SECONDS))
 
+
+def _background_json(
+    client: Any,
+    model_name: str,
+    input_parts: list[dict[str, Any]],
+    schema: type[BaseModel],
+    *,
+    operation: str,
+    progress_callback: Callable[[str, float], None] | None = None,
+    model_router: GeminiModelRouter | None = None,
+    checkpoint_path: Path | None = None,
+) -> Any:
+    """Run or resume a background task, switching models only before a job is accepted."""
+    if model_router is None:
+        return _background_json_for_model(
+            client, model_name, input_parts, schema,
+            operation=operation,
+            progress_callback=progress_callback,
+            checkpoint_path=checkpoint_path,
+        )
+
+    checkpoint = _read_interaction_checkpoint(checkpoint_path, operation=operation)
+    models = model_router.models_for_request(model_name)
+    if checkpoint:
+        models = [checkpoint["model_name"], *[m for m in models if m != checkpoint["model_name"]]]
+
+    failures: list[str] = []
+    for candidate_model in models:
+        try:
+            result = _background_json_for_model(
+                client, candidate_model, input_parts, schema,
+                operation=operation,
+                progress_callback=progress_callback,
+                checkpoint_path=checkpoint_path,
+            )
+        except _GeminiBackgroundJobPending:
+            raise
+        except Exception as exc:
+            if not model_router.is_failover_error(exc):
+                raise
+            model_router.record_failure(candidate_model, exc, operation=operation)
+            failures.append(
+                f"{candidate_model}: HTTP {_gemini_http_status(exc) or 'unavailable'} — {str(exc)[:220]}"
+            )
+            continue
+        model_router.record_success(candidate_model, operation=operation)
+        return result
+
+    detail = "; ".join(failures) or "no eligible fallback models remain"
+    raise RuntimeError(
+        f"{operation} failed on every configured Gemini model. "
+        f"Completed stages and checkpoints were preserved. Model failures: {detail}"
+    )
 
 def _prefilter_candidates(
     candidates: list[Candidate], limit: int = AI_PREFILTER_CANDIDATES,
@@ -1860,6 +2024,17 @@ def analyze_transcript(
             except Exception:
                 pass
 
+    model_route_path = (
+        _stage_cache_path(cache_root, "model_route", cache_key)
+        if cache_root is not None and cache_key else None
+    )
+    model_router = GeminiModelRouter(
+        primary_model=model_name,
+        fallback_models=(*GEMINI_FALLBACK_MODELS, *GEMINI_EXTRA_FALLBACK_MODELS),
+        state_path=model_route_path,
+        progress_callback=progress_callback,
+    )
+
     _progress(progress_callback, "Generating candidate moments locally…", 0.08)
     candidates = generate_candidates(
         transcript_data,
@@ -1903,6 +2078,7 @@ def analyze_transcript(
                 candidates=candidates,
                 video_duration=video_duration,
                 progress_callback=progress_callback,
+                model_router=model_router,
             )
             if agentic_review is not None and agentic_cache_path is not None:
                 _write_stage_cache(
@@ -2039,6 +2215,7 @@ Do not make candidate-specific face, speaker, action, or composition claims unle
             ranking_parts,
             cache_path=rank_cache_path,
             progress_callback=progress_callback,
+            model_router=model_router,
         )
         # The first pass has no candidate-aligned visuals. Enforce a neutral visual
         # placeholder regardless of what the model returned so this dimension cannot
@@ -2211,12 +2388,18 @@ Use the timestamped transcript context and buffers as the source of truth. You m
         if critic_cache_path is not None else None
     )
     if final is None:
+        critic_checkpoint_path = (
+            critic_cache_path.with_suffix(".interaction.json")
+            if critic_cache_path is not None else None
+        )
         if GEMINI_BACKGROUND_CRITIQUE:
             try:
                 final = _background_json(
                     client, model_name, critic_parts, FinalAnalysis,
                     operation="Gemini final critique",
                     progress_callback=progress_callback,
+                    model_router=model_router,
+                    checkpoint_path=critic_checkpoint_path,
                 )
             except Exception as exc:
                 if not _background_mode_unsupported(exc):
@@ -2226,17 +2409,22 @@ Use the timestamped transcript context and buffers as the source of truth. You m
                     client, model_name, critic_parts, FinalAnalysis,
                     retries=AI_CRITIC_RETRIES,
                     operation="Gemini final critique",
+                    model_router=model_router,
+                    progress_callback=progress_callback,
                 )
         else:
             final = _call_json(
                 client, model_name, critic_parts, FinalAnalysis,
                 retries=AI_CRITIC_RETRIES,
                 operation="Gemini final critique",
+                model_router=model_router,
+                progress_callback=progress_callback,
             )
         if critic_cache_path is not None:
             _write_stage_cache(critic_cache_path, final, stage="final_critic")
     else:
         _progress(progress_callback, "Restored the completed Gemini final critique from the local stage cache…", 0.76)
+
     # Source rejection is a legitimate result. Do not synthesize or backfill
     # clips merely to reach a quota when the editor rejects the full source.
     if final.source_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
@@ -2325,6 +2513,8 @@ Use the timestamped transcript context and buffers as the source of truth. You m
                     client, model_name, retry_parts, FinalAnalysis,
                     retries=1,
                     operation="Gemini backup candidate critique",
+                    model_router=model_router,
+                    progress_callback=progress_callback,
                 )
                 retry_raw = retry_final.segments if retry_final.source_decision not in {"REJECT", "INSUFFICIENT_EVIDENCE"} else []
                 if retry_final.source_decision == "REVIEW":
