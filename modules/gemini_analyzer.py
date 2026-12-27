@@ -1884,14 +1884,36 @@ def analyze_transcript(
 
     agentic_review = None
     if agentic_video_enabled:
-        agentic_review = _agentic_video_review(
-            api_key=api_key,
-            model_name=model_name,
-            video_path=video_path or "",
-            candidates=candidates,
-            video_duration=video_duration,
-            progress_callback=progress_callback,
-        )
+        agentic_cache_path = None
+        if cache_root is not None and cache_key:
+            agentic_cache_path = _stage_cache_path(
+                cache_root,
+                "agentic_video_review",
+                f"{cache_key}:{_candidate_fingerprint(candidates)}",
+            )
+        if agentic_cache_path is not None:
+            agentic_review = _read_stage_cache(
+                agentic_cache_path, AgenticVideoReview, stage="agentic_video_review",
+            )
+        if agentic_review is None:
+            agentic_review = _agentic_video_review(
+                api_key=api_key,
+                model_name=model_name,
+                video_path=video_path or "",
+                candidates=candidates,
+                video_duration=video_duration,
+                progress_callback=progress_callback,
+            )
+            if agentic_review is not None and agentic_cache_path is not None:
+                _write_stage_cache(
+                    agentic_cache_path, agentic_review, stage="agentic_video_review",
+                )
+        else:
+            _progress(
+                progress_callback,
+                "Restored the completed Agentic Video review from the local stage cache…",
+                0.36,
+            )
         extra_candidates = _agentic_candidates(agentic_review, candidates, transcript_data, video_duration)
         if extra_candidates:
             candidates.extend(extra_candidates)
@@ -2002,11 +2024,21 @@ Do not make candidate-specific face, speaker, action, or composition claims unle
         )
     else:
         ranking_parts = _ranking_input_parts(rank_prompt, frame_paths)
-        _progress(progress_callback, "Sending focused candidate set to Gemini for ranking…", 0.32)
-        ranking = _call_json(
-            client, model_name, ranking_parts, CandidateRanking,
-            retries=AI_RANK_RETRIES,
-            operation="Gemini candidate ranking",
+        _progress(progress_callback, "Sending focused candidate set to Gemini for background ranking…", 0.32)
+        rank_cache_path = None
+        if cache_root is not None and cache_key:
+            rank_prompt_fingerprint = hashlib.sha256(rank_prompt.encode("utf-8")).hexdigest()
+            rank_cache_path = _stage_cache_path(
+                cache_root,
+                "candidate_ranking",
+                f"{cache_key}:{_candidate_fingerprint(candidates)}:{rank_prompt_fingerprint}",
+            )
+        ranking = _run_candidate_ranking(
+            client,
+            model_name,
+            ranking_parts,
+            cache_path=rank_cache_path,
+            progress_callback=progress_callback,
         )
         # The first pass has no candidate-aligned visuals. Enforce a neutral visual
         # placeholder regardless of what the model returned so this dimension cannot
@@ -2163,37 +2195,48 @@ Use the timestamped transcript context and buffers as the source of truth. You m
     critic_parts: list[dict[str, Any]] = [{"type": "text", "text": critic_prompt}]
     critic_parts.extend(_candidate_frame_parts(candidate_frame_evidence))
     _progress(progress_callback, f"Running final AI critique on {len(shortlisted)} shortlisted clips (timeout {GEMINI_TIMEOUT}s)…", 0.58)
-    if GEMINI_BACKGROUND_CRITIQUE:
-        try:
-            final = _background_json(
-                client, model_name, critic_parts, FinalAnalysis,
-                operation="Gemini final critique",
-                progress_callback=progress_callback,
-            )
-        except Exception as exc:
-            # Background execution is preferred for long-running critiques, but
-            # some model/account combinations can reject background mode. Fall
-            # back once to the bounded synchronous path instead of failing the
-            # whole clip pipeline.
-            message = str(exc).lower()
-            unsupported = any(token in message for token in (
-                "background", "not supported", "unsupported", "invalid_argument",
-                "bad request", "400", "method not allowed",
-            ))
-            if not unsupported:
-                raise
-            _progress(progress_callback, "Background execution unavailable; using bounded synchronous critique…", 0.62)
+    critic_cache_path = None
+    if cache_root is not None and cache_key:
+        critic_cache_path = _stage_cache_path(
+            cache_root,
+            "final_critic",
+            (
+                f"{cache_key}:"
+                f"{hashlib.sha256(critic_prompt.encode('utf-8')).hexdigest()}:"
+                f"{_frame_evidence_fingerprint(candidate_frame_evidence)}"
+            ),
+        )
+    final = (
+        _read_stage_cache(critic_cache_path, FinalAnalysis, stage="final_critic")
+        if critic_cache_path is not None else None
+    )
+    if final is None:
+        if GEMINI_BACKGROUND_CRITIQUE:
+            try:
+                final = _background_json(
+                    client, model_name, critic_parts, FinalAnalysis,
+                    operation="Gemini final critique",
+                    progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                if not _background_mode_unsupported(exc):
+                    raise
+                _progress(progress_callback, "Background execution unavailable; using bounded synchronous critique…", 0.62)
+                final = _call_json(
+                    client, model_name, critic_parts, FinalAnalysis,
+                    retries=AI_CRITIC_RETRIES,
+                    operation="Gemini final critique",
+                )
+        else:
             final = _call_json(
                 client, model_name, critic_parts, FinalAnalysis,
                 retries=AI_CRITIC_RETRIES,
                 operation="Gemini final critique",
             )
+        if critic_cache_path is not None:
+            _write_stage_cache(critic_cache_path, final, stage="final_critic")
     else:
-        final = _call_json(
-            client, model_name, critic_parts, FinalAnalysis,
-            retries=AI_CRITIC_RETRIES,
-            operation="Gemini final critique",
-        )
+        _progress(progress_callback, "Restored the completed Gemini final critique from the local stage cache…", 0.76)
     # Source rejection is a legitimate result. Do not synthesize or backfill
     # clips merely to reach a quota when the editor rejects the full source.
     if final.source_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
