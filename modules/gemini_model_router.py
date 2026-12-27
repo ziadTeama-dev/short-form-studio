@@ -41,7 +41,7 @@ def is_model_failover_error(exc: Exception) -> bool:
     code = _status_code(exc)
     message = str(exc).casefold()
 
-    if code in {500, 502, 503, 504}:
+    if code in {408, 500, 502, 503, 504}:
         return True
 
     if code == 429:
@@ -263,6 +263,7 @@ class GeminiModelRouter:
         retries: int = 2,
         progress_callback: Callable[[str, float], None] | None = None,
         requested_model: str | None = None,
+        allow_timeout_failover: bool = False,
     ) -> Any:
         """Run one synchronous model request with bounded retry + failover."""
         models = self.models_for_request(requested_model)
@@ -296,10 +297,24 @@ class GeminiModelRouter:
                         delay = _retry_delay(exc, attempt)
                         emit(
                             f"{operation}: request to {model} timed out; retrying the same request "
-                            f"in {delay:.1f}s to avoid duplicate model jobs…"
+                            f"in {delay:.1f}s before considering a model switch…"
                         )
                         time.sleep(delay)
                         continue
+                    if ambiguous_transient and allow_timeout_failover:
+                        self.record_failure(model, exc, operation=operation)
+                        failures.append(
+                            f"{model}: client-side timeout after {attempt + 1} attempt(s) — {str(exc)[:220]}"
+                        )
+                        log_event(
+                            "gemini_timeout_failover",
+                            operation=operation,
+                            failed_model=model,
+                            next_model=self.models_for_request()[0] if self.models_for_request() else None,
+                            attempts=attempt + 1,
+                            warning="The timed-out synchronous generation may still finish server-side.",
+                        )
+                        break
                     if failover_error:
                         self.record_failure(model, exc, operation=operation)
                         failures.append(f"{model}: HTTP {code or 'unavailable'} — {str(exc)[:220]}")
