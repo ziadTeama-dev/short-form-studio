@@ -208,3 +208,33 @@ def test_explicit_paid_tier_model_restriction_can_skip_that_model(monkeypatch):
 
     assert router.execute(operation="ranking", request=request, retries=2) == "gemini-free-fallback"
     assert calls == ["gemini-premium", "gemini-free-fallback"]
+
+
+def test_sync_request_timeout_retries_same_model_then_fails_over(monkeypatch):
+    fast_router(monkeypatch)
+    router = gmr.GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+    calls = []
+
+    def request(model):
+        calls.append(model)
+        if model == "gemini-primary":
+            raise TimeoutError(
+                "Request timed out. This is a client-side timeout. "
+                "You can increase the timeout by setting the timeout argument."
+            )
+        return model
+
+    assert router.execute(
+        operation="Gemini candidate ranking",
+        request=request,
+        retries=1,
+        allow_timeout_failover=True,
+    ) == "gemini-fallback"
+    assert calls == ["gemini-primary", "gemini-primary", "gemini-fallback"]
+
+
+def test_http_408_is_a_retryable_failover_error():
+    assert gmr.is_model_failover_error(HttpError(408, "Request Timeout"))
