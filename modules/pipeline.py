@@ -102,7 +102,6 @@ class PipelineOptions:
     clean_audio: bool = CLEAN_AUDIO_BY_DEFAULT
     audio_event_analysis_enabled: bool = True
     agentic_video_enabled: bool = False
-    speaker_intelligence_enabled: bool = False
     visual_motion_analysis_enabled: bool = False
     export_subtitles: bool = EXPORT_SUBTITLES_BY_DEFAULT
     export_thumbnail: bool = EXPORT_THUMBNAIL_BY_DEFAULT
@@ -115,6 +114,7 @@ class PipelineOptions:
     # Optional editorial preferences. Kept as plain JSON-compatible values so
     # Streamlit and CLI share the same backward-compatible pipeline interface.
     creator_brief: dict[str, Any] = field(default_factory=dict)
+    speaker_intelligence_enabled: bool = False
 
 
 @dataclass
