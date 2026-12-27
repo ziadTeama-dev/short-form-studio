@@ -494,12 +494,11 @@ def _agentic_video_review(
         log_event("agentic_video_skipped", reason="source_video_missing")
         return None
 
-    from google import genai
-
     client = None
     uploaded = None
     upload_name = None
     try:
+        from google import genai
         client = genai.Client(
             api_key=api_key,
             http_options={
@@ -673,13 +672,17 @@ def _agentic_candidates(
         if duplicate:
             continue
 
-        transcript_text = " ".join(
-            str(item.get("text", "")).strip()
-            for item in transcript
-            if str(item.get("text", "")).strip()
-            and float(item.get("start", 0.0) or 0.0) <= end
-            and float(item.get("start", 0.0) or 0.0) + max(0.05, float(item.get("duration", 0.0) or 0.0)) >= start
-        ).strip()
+        transcript_parts: list[str] = []
+        for item in transcript:
+            try:
+                cue_start = float(item.get("start", 0.0) or 0.0)
+                cue_end = cue_start + max(0.05, float(item.get("duration", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                continue
+            cue_text = str(item.get("text", "")).strip()
+            if cue_text and cue_start <= end and cue_end >= start:
+                transcript_parts.append(cue_text)
+        transcript_text = " ".join(transcript_parts).strip()
         hint = str(moment.description).strip()
         candidate_text = transcript_text or f"[Agentic visual/audio moment: {hint}]"
         evidence = (
@@ -1734,7 +1737,7 @@ Prioritize:
 - emotional intensity
 - information density
 - avoid repetition and weak endings
-- visual potential is UNKNOWN in this text-first pass; do not infer what a candidate looks like from source-wide frames
+- do not infer visual events from source-wide overview frames; when Agentic Video evidence is supplied, use only its timestamped, candidate-linked observations and keep its confidence/uncertainty visible
 - acoustic energy events are numeric signal heuristics only; a spike is NOT proof of laughter, cheering, excitement, an impact, or any semantic cause
 - optical-flow motion events are sparse visual heuristics only; a motion spike is NOT proof of a specific action, object interaction, reaction, or gameplay event
 
@@ -1759,7 +1762,7 @@ PLATFORM GUIDANCE: {profile.ai_guidance}
 VISUAL SHOT ANALYSIS:
 {shot_context}
 
-TEXT-FIRST DISCOVERY PASS: global overview frames are deliberately withheld from this candidate-ranking request because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. Do not make candidate-specific visual claims during this pass. Any audio or optical-flow event in candidate notes is a numeric heuristic with unknown cause, not laughter/emotion/action/event classification.
+CANDIDATE RANKING PASS: global overview frames are deliberately withheld because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. If Agentic Video evidence is present, it is the only permitted candidate-specific audio/visual observation in this pass and must be used with its exact timestamp and confidence. Any local audio or optical-flow signal remains a numeric heuristic with unknown cause, not laughter/emotion/action/event classification.
 
 CANDIDATES WITH NARRATIVE BUFFERS:
 {_candidate_text(candidates, transcript_data)}
@@ -1771,7 +1774,7 @@ FULL TRANSCRIPT (timestamped):
 
 Use the timestamped transcript and candidate buffers as the source of truth. Do not invent missing dialogue.
 
-Do not make candidate-specific face, speaker, action, or composition claims in this text-only ranking pass. Those decisions are reserved for the final critique when candidate-aligned frames are attached.
+Do not make candidate-specific face, speaker, action, or composition claims unless supported by the candidate's timestamped Agentic Video evidence. Final visual/reframing decisions remain with the critic and candidate-aligned frames.
 """.strip()
 
     if visual_first_mode:
@@ -1888,7 +1891,7 @@ For each final clip:
 17. Use center for static/wide compositions where tracking would add unnecessary motion.
 18. Use smooth_face for normal talking-head content; use dynamic_face only when subject movement is substantial.
 19. Use hybrid when movement is meaningful but a fully locked face-following crop would feel distracting.
-20. If this candidate has no attached frame, do not claim a visible subject, active speaker, or visual payoff; choose a conservative framing default and say evidence is unavailable.
+20. If this candidate has no attached frame and no Agentic visual evidence, do not claim a visible subject, active speaker, or visual payoff; choose a conservative framing default and say evidence is unavailable.
 21. reframing_reason must briefly explain the visual choice without inventing events.
 22. Choose ONE caption_preset for the clip based on the actual content, pacing, tone, speaker style, language, and visual energy. The goal is to choose the most natural caption treatment, not always the most dramatic one.
 - normal: traditional subtitle presentation; use for calm, informational, formal, or low-energy content where effects would distract.
@@ -2031,6 +2034,9 @@ Use the timestamped transcript context and buffers as the source of truth. You m
                 visual_evidence_note,
                 backup_visual_note,
             ).replace(
+                agentic_evidence_text,
+                _format_agentic_evidence(agentic_review, backup_candidates),
+            ).replace(
                 _candidate_text(shortlisted, transcript_data),
                 _candidate_text(backup_candidates, transcript_data),
             ).replace(
@@ -2061,6 +2067,10 @@ Use the timestamped transcript context and buffers as the source of truth. You m
                     operation="Gemini backup candidate critique",
                 )
                 retry_raw = retry_final.segments if retry_final.source_decision not in {"REJECT", "INSUFFICIENT_EVIDENCE"} else []
+                if retry_final.source_decision == "REVIEW":
+                    for segment in retry_raw:
+                        if segment.editorial_decision == "KEEP":
+                            segment.editorial_decision = "REVIEW"
                 retry_mapped = _validate_source_candidate_mapping(retry_raw, backup_candidates)
                 _apply_visual_evidence_constraints(retry_mapped, backup_evidence, backup_candidates)
                 retry_normalized = _refine_boundaries(retry_mapped, transcript_data, video_duration)
