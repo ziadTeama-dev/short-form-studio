@@ -596,32 +596,9 @@ SUPPLIED CANDIDATE WINDOWS:
             },
         )
         review = AgenticVideoReview.model_validate_json(_interaction_text(interaction))
-        candidate_windows_by_id = {
-            int(candidate.candidate_id): (float(candidate.start_time), float(candidate.end_time))
-            for candidate in candidates
-        }
-        verified_observations: list[AgenticCandidateEvidence] = []
-        for item in review.candidate_observations:
-            window = candidate_windows_by_id.get(int(item.candidate_id))
-            if window is None:
-                continue
-            try:
-                observed_start = float(item.start_time)
-                observed_end = float(item.end_time)
-            except (TypeError, ValueError):
-                continue
-            # Reject observations that cannot be anchored inside the exact
-            # candidate window (allowing only small timestamp-rounding drift).
-            if (
-                not math.isfinite(observed_start)
-                or not math.isfinite(observed_end)
-                or observed_end <= observed_start
-                or observed_start < window[0] - 0.5
-                or observed_end > window[1] + 0.5
-            ):
-                continue
-            verified_observations.append(item)
-        review.candidate_observations = verified_observations
+        review.candidate_observations = _verified_agentic_observations(
+            review.candidate_observations, candidates,
+        )
         review.additional_moments = review.additional_moments[:GEMINI_AGENTIC_MAX_NEW_CANDIDATES]
         log_event(
             "agentic_video_analysis_complete",
@@ -664,6 +641,38 @@ SUPPLIED CANDIDATE WINDOWS:
                 client.close()
             except Exception as close_exc:
                 log_event("agentic_video_client_close_failed", error=str(close_exc)[:240])
+
+
+def _verified_agentic_observations(
+    observations: list[AgenticCandidateEvidence],
+    candidates: list[Candidate],
+) -> list[AgenticCandidateEvidence]:
+    """Keep only timestamped observations that fall inside their claimed candidate windows."""
+    candidate_windows = {
+        int(candidate.candidate_id): (float(candidate.start_time), float(candidate.end_time))
+        for candidate in candidates
+    }
+    verified: list[AgenticCandidateEvidence] = []
+    for item in observations:
+        window = candidate_windows.get(int(item.candidate_id))
+        if window is None:
+            continue
+        try:
+            observed_start = float(item.start_time)
+            observed_end = float(item.end_time)
+        except (TypeError, ValueError):
+            continue
+        # Allow a small margin for timestamp rounding, never a different scene.
+        if (
+            not math.isfinite(observed_start)
+            or not math.isfinite(observed_end)
+            or observed_end <= observed_start
+            or observed_start < window[0] - 0.5
+            or observed_end > window[1] + 0.5
+        ):
+            continue
+        verified.append(item)
+    return verified
 
 
 def _format_agentic_evidence(
