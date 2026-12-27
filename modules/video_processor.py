@@ -1146,7 +1146,8 @@ def plan_framing(
         return None, {"error": "invalid source dimensions"}
     source_ratio = src_w / float(src_h)
 
-    frame_dir = path.parent / "framing_plan_frames"
+    # Each concurrently rendered clip gets an isolated frame cache directory.
+    frame_dir = path.parent / "framing_plan_frames" / f"clip_{int(start * 1000)}_{int(end * 1000)}"
     paths = _extract_jpegs_batch(
         ffmpeg, path, float(start_time), float(end_time), frame_dir,
         max(8, int(samples)), width=480, crop_rect=crop_rect,
@@ -1218,7 +1219,7 @@ def _bbox_iou_normalized(a: tuple[float, float, float, float], b: tuple[float, f
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     ix1, iy1 = max(ax, bx), max(ay, by)
-    ix2, iy2 = min(ax + aw, bx + bw), min(ay + bh, by + bh)
+    ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
     intersection = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     union = max(1e-9, aw * ah + bw * bh - intersection)
     return intersection / union
