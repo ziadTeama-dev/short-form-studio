@@ -1,6 +1,10 @@
 # Changelog
 
 ## 2026-12-27 — Multi-model Gemini failover and background-job resume
+- Increased the default Gemini candidate-ranking client timeout to 900 seconds and configured explicit SDK retry options for transient 408/429/5xx responses.
+- Synchronous candidate-ranking timeouts now retry the selected model first, then fail over to the next configured model after the bounded retry budget. The error path records that a timed-out synchronous generation may still complete server-side.
+- Background POST creation keeps SDK-level automatic retries disabled to avoid transparent duplicate interactions; polling a known interaction ID retries transient network timeouts safely.
+- Added regression tests for the actual `_call_json` timeout-to-fallback path, no-duplicate background creation on ambiguous timeout, background polling retry, and SDK HTTP option construction.
 - Added ordered Gemini model routing with default fallbacks `gemini-helium` and `gemini-3.5-flash-lite`, plus an optional extra fallback list for models requiring a paid API tier.
 - Added bounded retries with jitter and `Retry-After` support for confirmed service/model overload; only clearly model-specific request/token rate limits trigger 429 failover. Billing, spend-cap, daily-quota, authentication, and deterministic request errors remain visible.
 - Routed candidate ranking, final critique, backup critique, and optional Agentic Video review through the same per-analysis model selection.
