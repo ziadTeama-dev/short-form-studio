@@ -72,7 +72,11 @@ def is_model_failover_error(exc: Exception) -> bool:
             "model does not exist", "model is not available",
             "model not available", "model is not supported",
         )
-        return any(marker in message for marker in model_markers)
+        # Google SDK messages commonly include the model ID between the words
+        # "model" and "not found" (for example, "Model 'x' not found").
+        return any(marker in message for marker in model_markers) or (
+            "model" in message and "not found" in message
+        )
 
     return False
 
