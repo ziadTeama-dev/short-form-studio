@@ -424,12 +424,13 @@ with st.expander("Privacy: what is sent to Gemini?", expanded=True):
     agentic_video_enabled = st.checkbox(
         "Enable Agentic Video Understanding (optional)",
         value=GEMINI_AGENTIC_VIDEO_ENABLED_DEFAULT,
-        help="Uploads the complete source video, including audio, to Gemini for targeted video inspection. This is separate from transcript/frame analysis.",
+        help="For long-form sources only: uploads the complete source video, including audio, to Gemini. Sources under the configured minimum duration use standard analysis instead.",
     )
     agentic_video_consent = False
     if agentic_video_enabled:
         st.warning(
-            "Agentic mode uploads the full video and its audio to Google Gemini for analysis. "
+            "For eligible long-form sources, Agentic mode uploads the full video and its audio to Google Gemini. "
+            "Sources below the configured minimum duration stay on standard analysis. "
             "Use it only for media you are authorized to share."
         )
         agentic_video_consent = st.checkbox(
