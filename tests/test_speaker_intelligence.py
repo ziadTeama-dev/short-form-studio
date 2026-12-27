@@ -135,3 +135,50 @@ def test_diarization_requires_token_without_leaking_or_loading_a_model(tmp_path,
 
     with pytest.raises(SpeakerIntelligenceError, match="HF_TOKEN is not set"):
         diarize_video(source, tmp_path / "cache")
+
+
+def test_visual_sampling_assigns_per_frame_speaker_scores_to_the_matching_face(tmp_path, monkeypatch):
+    from PIL import Image
+    import numpy as np
+    import modules.video_processor as video_processor
+
+    def synthetic_motion(frame, box, previous_roi, size=(48, 48)):
+        if size == (48, 24):
+            timestamp = int(frame[0, 0, 0])
+            left_face = box[0] < 100
+            if timestamp < 2:
+                return 0.22 if left_face else 0.01
+            return 0.01 if left_face else 0.21
+        return 0.0
+
+    monkeypatch.setattr(video_processor, "_normalized_roi_motion", synthetic_motion)
+    detections = [
+        {
+            "category": "face", "bbox": (0.10, 0.10, 0.15, 0.40),
+            "confidence": 0.95, "importance": 0.58, "source": "test",
+        },
+        {
+            "category": "face", "bbox": (0.70, 0.10, 0.15, 0.40),
+            "confidence": 0.95, "importance": 0.58, "source": "test",
+        },
+    ]
+    records = []
+    for timestamp in range(4):
+        frame_path = tmp_path / f"frame_{timestamp}.png"
+        Image.fromarray(np.full((100, 200, 3), timestamp, dtype=np.uint8)).save(frame_path)
+        records.append((float(timestamp), [dict(item) for item in detections], frame_path))
+
+    turns = [
+        {"start": 0.0, "end": 2.0, "speaker_id": "SPEAKER_00"},
+        {"start": 2.0, "end": 4.0, "speaker_id": "SPEAKER_01"},
+    ]
+    annotated, report = video_processor._apply_speaker_evidence_to_shot(
+        records, turns, shot_index=3,
+    )
+
+    assert report["assignments"] == 2
+    assert report["unmapped_speakers"] == 0
+    assert annotated[0][1][0]["speaker_score"] > annotated[0][1][1]["speaker_score"]
+    assert annotated[2][1][1]["speaker_score"] > annotated[2][1][0]["speaker_score"]
+    assert annotated[0][1][0]["speaker_score"] > 0.8
+    assert annotated[2][1][1]["speaker_score"] > 0.8
