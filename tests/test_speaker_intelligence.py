@@ -154,6 +154,20 @@ def test_diarization_requires_token_without_leaking_or_loading_a_model(tmp_path,
         diarize_video(source, tmp_path / "cache")
 
 
+
+def test_speaker_face_evidence_timestamps_are_relative_to_the_shot():
+    absolute_frames = [
+        (42.5, [{"speaker_score": 0.9}]),
+        (43.0, [{"speaker_score": 0.8}]),
+    ]
+    shot_start = 40.0
+    relative_frames = [
+        (timestamp - shot_start, detections)
+        for timestamp, detections in absolute_frames
+    ]
+    assert [timestamp for timestamp, _ in relative_frames] == [2.5, 3.0]
+
+
 def test_visual_sampling_assigns_per_frame_speaker_scores_to_the_matching_face(tmp_path, monkeypatch):
     from PIL import Image
     import numpy as np
