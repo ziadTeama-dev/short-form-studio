@@ -120,3 +120,55 @@ def test_gemini_http_options_include_transient_retries():
     assert options.timeout == 900_000
     assert options.retry_options.attempts == 4
     assert options.retry_options.http_status_codes == [408, 429, 500, 502, 503, 504]
+
+
+def test_call_json_switches_models_after_bounded_client_timeout(monkeypatch):
+    from pydantic import BaseModel
+    from modules.gemini_model_router import GeminiModelRouter
+    from modules import gemini_model_router as router_module
+
+    class ResponseSchema(BaseModel):
+        result: str
+
+    class Interactions:
+        def __init__(self):
+            self.models = []
+
+        def create(self, **kwargs):
+            self.models.append(kwargs["model"])
+            if kwargs["model"] == "gemini-primary":
+                raise TimeoutError(
+                    "Request timed out. This is a client-side timeout. "
+                    "You can increase the timeout by setting the timeout argument."
+                )
+            return type("Interaction", (), {"output_text": '{"result": "fallback-ok"}', "steps": []})()
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    monkeypatch.setattr(ga, "_gemini_schema", lambda _schema: {"type": "object"})
+    monkeypatch.setattr(router_module, "_retry_delay", lambda _exc, _attempt: 0.0)
+    monkeypatch.setattr(router_module.time, "sleep", lambda _seconds: None)
+
+    client = Client()
+    router = GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+
+    result = ga._call_json(
+        client,
+        "gemini-primary",
+        [{"type": "text", "text": "rank"}],
+        ResponseSchema,
+        retries=1,
+        operation="Gemini candidate ranking",
+        model_router=router,
+    )
+
+    assert result.result == "fallback-ok"
+    assert client.interactions.models == [
+        "gemini-primary", "gemini-primary", "gemini-fallback",
+    ]
+    assert router.active_model == "gemini-fallback"
