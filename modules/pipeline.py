@@ -808,6 +808,19 @@ def render_prepared(
     checked_segments: list[Any] = []
     speaker_turns: list[dict[str, Any]] = []
     speaker_report: dict[str, Any] = {"enabled": False, "status": "disabled"}
+
+    for index, segment in enumerate(source_segments, start=1):
+        start = float(getattr(segment, "start_time", -1))
+        end = float(getattr(segment, "end_time", -1))
+        if start < 0 or end > prepared.duration or end <= start:
+            prepared._consumed = False
+            raise PipelineError(f"Candidate #{index} has invalid boundaries ({start:.2f}–{end:.2f}s).")
+        if end - start < MIN_CLIP_DURATION or end - start > MAX_CLIP_DURATION:
+            prepared._consumed = False
+            raise PipelineError(
+                f"Candidate #{index} must be between {MIN_CLIP_DURATION:g} and {MAX_CLIP_DURATION:g} seconds."
+            )
+        checked_segments.append(_replace_segment_boundaries(segment, start, end))
     if options.speaker_intelligence_enabled:
         if not prepared.has_audio:
             speaker_report = {
@@ -860,18 +873,6 @@ def render_prepared(
                     error=str(speaker_exc)[:500],
                 )
 
-    for index, segment in enumerate(source_segments, start=1):
-        start = float(getattr(segment, "start_time", -1))
-        end = float(getattr(segment, "end_time", -1))
-        if start < 0 or end > prepared.duration or end <= start:
-            prepared._consumed = False
-            raise PipelineError(f"Candidate #{index} has invalid boundaries ({start:.2f}–{end:.2f}s).")
-        if end - start < MIN_CLIP_DURATION or end - start > MAX_CLIP_DURATION:
-            prepared._consumed = False
-            raise PipelineError(
-                f"Candidate #{index} must be between {MIN_CLIP_DURATION:g} and {MAX_CLIP_DURATION:g} seconds."
-            )
-        checked_segments.append(_replace_segment_boundaries(segment, start, end))
     try:
         transcript_for_render = prepared.caption_transcript or prepared.transcript
         clips, failures = _render_all(
