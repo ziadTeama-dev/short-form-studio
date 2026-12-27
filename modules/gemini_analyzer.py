@@ -22,7 +22,7 @@ from config import (
     PREFERRED_MAX_CLIP_DURATION, GEMINI_TIMEOUT, GEMINI_API_VERSION, AI_CRITIC_RETRIES,
     GEMINI_BACKGROUND_CRITIQUE, GEMINI_BACKGROUND_POLL_SECONDS, GEMINI_BACKGROUND_MAX_WAIT,
     GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
-    GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT,
+    GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
     GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
 )
@@ -229,6 +229,7 @@ def _analysis_cache_fingerprint() -> str:
         "max_clip_duration": MAX_CLIP_DURATION,
         "agentic_api_version": GEMINI_AGENTIC_API_VERSION,
         "agentic_timeout": GEMINI_AGENTIC_TIMEOUT,
+        "agentic_min_video_seconds": GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
         "agentic_max_new_candidates": GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
     }, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()[:16]
@@ -520,6 +521,19 @@ def _agentic_video_review(
     source = Path(video_path)
     if not source.is_file():
         log_event("agentic_video_skipped", reason="source_video_missing")
+        return None
+    if float(video_duration) < GEMINI_AGENTIC_MIN_VIDEO_SECONDS:
+        log_event(
+            "agentic_video_skipped",
+            reason="source_below_minimum_duration",
+            source_duration=round(float(video_duration), 3),
+            minimum_duration=GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
+        )
+        _progress(
+            progress_callback,
+            f"Source is shorter than {GEMINI_AGENTIC_MIN_VIDEO_SECONDS}s; using standard video analysis to avoid Agentic overhead…",
+            0.36,
+        )
         return None
 
     client = None
