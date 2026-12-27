@@ -1096,8 +1096,8 @@ def _background_json_for_model(
                     attempts = attempt + 1
                     if failover_error:
                         raise RuntimeError(
-                            f"{operation} could not start on {model_name} after {attempts} "
-                            f"attempts because Gemini returned HTTP {status_code or 'model unavailable'}. "
+                            f"{operation} could not start after {attempts} attempts on {model_name} "
+                            f"because Gemini returned HTTP {status_code or 'model unavailable'}. "
                             "This is usually temporary service overload; try again later if no fallback is available. "
                             f"Details: {exc}"
                         ) from exc
