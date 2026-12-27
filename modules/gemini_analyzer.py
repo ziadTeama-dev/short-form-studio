@@ -1096,7 +1096,7 @@ def _background_json_for_model(
             except Exception as exc:
                 status_code = _gemini_http_status(exc)
                 failover_error = is_model_failover_error(exc)
-                retryable = failover_error and status_code not in {400, 404}
+                retryable = failover_error and status_code not in {400, 403, 404}
                 if not retryable or attempt >= GEMINI_BACKGROUND_START_RETRIES:
                     attempts = attempt + 1
                     if failover_error:
