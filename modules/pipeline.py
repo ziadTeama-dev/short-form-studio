@@ -85,6 +85,44 @@ def _copy_video_and_hash(source: Path, destination: Path) -> str:
     return digest.hexdigest()[:12]
 
 
+def _cached_scene_cuts(
+    actual_video_path: Path,
+    source_id: str,
+    duration: float,
+) -> list[float]:
+    """Reuse completed shot detection across retries of the same source."""
+    try:
+        size_bytes = actual_video_path.stat().st_size
+    except OSError:
+        size_bytes = 0
+    identity = (
+        f"{source_id}:{size_bytes}:{round(float(duration), 3)}:"
+        f"{SHOT_DETECTION_THRESHOLD}:{SHOT_MIN_DURATION}:scene-cuts-v1"
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    cache_path = Path(CACHE_DIR) / "shot_boundaries" / f"{digest}.json"
+    if cache_path.is_file():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            cuts = [float(value) for value in payload["cuts"]]
+            if all(0.0 <= value <= float(duration) for value in cuts):
+                log_event("scene_cut_cache_hit", source_id=source_id, cut_count=len(cuts))
+                return cuts
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            cache_path.unlink(missing_ok=True)
+
+    cuts = _cached_scene_cuts(actual_video_path, source_id, duration)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_path.with_name(f"{cache_path.stem}.tmp")
+    try:
+        temporary.write_text(json.dumps({"cuts": cuts}), encoding="utf-8")
+        temporary.replace(cache_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    log_event("scene_cut_cache_saved", source_id=source_id, cut_count=len(cuts))
+    return cuts
+
+
 @dataclass
 class PipelineOptions:
     platform: str = "tiktok"
@@ -633,6 +671,7 @@ def prepare_youtube(
                 local_transcript, local_meta = get_local_transcript(
                     actual_video_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
                     language=LOCAL_TRANSCRIPT_LANGUAGE,
+                    source_identity=f"youtube:{video_id}",
                 )
             except Exception as exc:
                 local_error = exc
@@ -730,6 +769,7 @@ def prepare_upload(
                 transcript, transcript_meta = get_local_transcript(
                     raw_path, CACHE_DIR, model_size=LOCAL_WHISPER_MODEL,
                     language=options.local_language or LOCAL_TRANSCRIPT_LANGUAGE,
+                    source_identity=f"upload:{source_id}",
                 )
             except Exception as exc:
                 transcript_meta = {"engine": "ASR unavailable", "error": str(exc)[:240]}
