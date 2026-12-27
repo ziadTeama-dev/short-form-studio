@@ -2,11 +2,14 @@
 from modules.candidate_engine import Candidate
 from modules.gemini_analyzer import (
     AgenticVideoReview,
+    CandidateRanking,
+    ScoredCandidate,
     ViralSegment,
     _agentic_candidates,
     _agentic_video_review,
     _build_analysis_cache_key,
     _candidate_overlaps_segments,
+    _run_candidate_ranking,
     _select_diverse_segments,
     _verified_agentic_observations,
 )
@@ -181,3 +184,67 @@ def test_agentic_video_skips_sources_below_minimum_duration(tmp_path):
     assert result is None
     assert progress
     assert "shorter than" in progress[-1][0]
+
+
+def _ranking_fixture():
+    return CandidateRanking(candidates=[
+        ScoredCandidate(
+            candidate_id=index,
+            hook_score=80,
+            retention_score=82,
+            emotional_score=75,
+            value_score=80,
+            visual_score=50,
+            context_score=84,
+            story_completeness_score=90,
+            story_complete=True,
+            shareability_score=78,
+            reason="Grounded candidate ranking fixture",
+        )
+        for index in (1, 2, 3)
+    ])
+
+
+def test_candidate_ranking_uses_background_mode_and_persists_successful_result(tmp_path):
+    from unittest.mock import patch
+
+    cache_path = tmp_path / "ranking.json"
+    expected = _ranking_fixture()
+
+    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
+         patch("modules.gemini_analyzer._background_json", return_value=expected) as background, \\
+         patch("modules.gemini_analyzer._call_json") as synchronous:
+        first = _run_candidate_ranking(
+            object(), "gemini-test", [{"type": "text", "text": "rank"}],
+            cache_path=cache_path,
+        )
+        background.assert_called_once()
+        synchronous.assert_not_called()
+
+    assert first == expected
+    assert cache_path.is_file()
+
+    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
+         patch("modules.gemini_analyzer._background_json", side_effect=AssertionError("must use cache")):
+        resumed = _run_candidate_ranking(
+            object(), "gemini-test", [{"type": "text", "text": "rank"}],
+            cache_path=cache_path,
+        )
+    assert resumed == expected
+
+
+def test_candidate_ranking_falls_back_to_long_timeout_sync_when_background_is_unsupported(tmp_path):
+    from unittest.mock import patch
+
+    expected = _ranking_fixture()
+    cache_path = tmp_path / "ranking.json"
+    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
+         patch("modules.gemini_analyzer._background_json", side_effect=RuntimeError("background is not supported")), \\
+         patch("modules.gemini_analyzer._call_json", return_value=expected) as synchronous:
+        result = _run_candidate_ranking(
+            object(), "gemini-test", [{"type": "text", "text": "rank"}],
+            cache_path=cache_path,
+        )
+    assert result == expected
+    synchronous.assert_called_once()
+    assert cache_path.is_file()
