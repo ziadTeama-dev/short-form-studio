@@ -385,3 +385,21 @@ def test_sidecar_transcript_uses_output_timeline_after_jump_cuts(tmp_path):
     assert output_start == 0.0
     assert output_end == 8.0
     assert clip.edit_timeline_path and Path(clip.edit_timeline_path).is_file()
+
+
+def test_scene_cut_results_are_reused_across_retries(tmp_path):
+    import modules.pipeline as pipeline
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"same-source-bytes")
+    cache_root = tmp_path / "cache"
+    with (
+        patch.object(pipeline, "CACHE_DIR", cache_root),
+        patch.object(pipeline, "detect_scene_cuts", return_value=[12.5, 27.0]) as detector,
+    ):
+        first = pipeline._cached_scene_cuts(source, "stable-source-id", 60.0)
+        second = pipeline._cached_scene_cuts(source, "stable-source-id", 60.0)
+
+    assert first == [12.5, 27.0]
+    assert second == first
+    detector.assert_called_once()
