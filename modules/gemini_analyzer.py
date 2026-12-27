@@ -1680,12 +1680,6 @@ def analyze_transcript(
         audio_events=audio_events,
         visual_events=visual_events,
     )
-    if len(candidates) < 3:
-        if transcript_data:
-            message = "Insufficient evidence: could not generate three distinct candidate moments from the available transcript and shot boundaries. Try a longer source."
-        else:
-            message = "Insufficient visual evidence: too few distinct scene windows were detected to judge this source reliably. Try a longer video with more usable visual variation. No filler clips were created."
-        raise RuntimeError(message)
     original_candidate_count = len(candidates)
     candidates = _prefilter_candidates(candidates, AI_PREFILTER_CANDIDATES, creator_brief=normalized_brief)
     _progress(progress_callback, f"Prefiltered {original_candidate_count} candidates → {len(candidates)} AI candidates…", 0.18)
@@ -1716,6 +1710,16 @@ def analyze_transcript(
                 candidate_ids=[item.candidate_id for item in extra_candidates],
             )
     agentic_evidence_text = _format_agentic_evidence(agentic_review, candidates)
+
+    if len(candidates) < 3:
+        if transcript_data:
+            message = "Insufficient evidence: could not generate three distinct candidate moments from the available transcript and shot boundaries."
+        else:
+            message = "Insufficient visual evidence: too few distinct scene windows were detected to judge this source reliably."
+        if agentic_video_enabled and agentic_review is None:
+            message += " Agentic Video was unavailable and the standard-analysis fallback did not find enough candidates."
+        message += " Try a longer or clearer source. No filler clips were created."
+        raise RuntimeError(message)
 
     from google import genai
     client = genai.Client(
@@ -1838,6 +1842,7 @@ Do not make candidate-specific face, speaker, action, or composition claims unle
             "Fewer than 3 candidate windows are available for final critique. "
             "Check transcription/shot detection and retry with a different source or local transcript."
         )
+    critic_agentic_evidence_text = _format_agentic_evidence(agentic_review, shortlisted)
     log_event(
         "clip_analysis_stage",
         stage="shortlist",
@@ -1889,7 +1894,7 @@ CREATOR BRIEF:
 
 CANDIDATE VISUAL EVIDENCE STATUS:
 {visual_evidence_note}
-{agentic_evidence_text}
+{critic_agentic_evidence_text}
 For any static-frame visual judgement, use only frames explicitly labeled for that candidate. Agentic observations may provide additional audio/video context, but must remain tied to their reported source timestamps and must not be treated as certainty when confidence is low. Scene-change windows are discovery proxies, not proof of emotion, laughter, cheering, action, or story meaning.
 
 For each final clip:
@@ -2055,7 +2060,7 @@ Use the timestamped transcript context and buffers as the source of truth. You m
                 visual_evidence_note,
                 backup_visual_note,
             ).replace(
-                agentic_evidence_text,
+                critic_agentic_evidence_text,
                 _format_agentic_evidence(agentic_review, backup_candidates),
             ).replace(
                 _candidate_text(shortlisted, transcript_data),
