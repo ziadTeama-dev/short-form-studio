@@ -2046,7 +2046,7 @@ Use the timestamped transcript context and buffers as the source of truth. You m
         backup_candidates = [
             candidate for candidate in shortlisted
             if int(candidate.candidate_id) not in attempted_ids
-            and not _candidate_overlaps_segments(candidate, normalized)
+            and not _candidate_overlaps_segments(candidate, initial_segments)
         ]
         remaining_slots = requested_clip_count - len(normalized)
         if backup_candidates and remaining_slots > 0:
