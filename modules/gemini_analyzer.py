@@ -1126,9 +1126,22 @@ def _background_json_for_model(
     while True:
         elapsed = time.monotonic() - started
         if elapsed > GEMINI_BACKGROUND_MAX_WAIT:
+            if checkpoint_path is None:
+                # Direct callers without durable state cannot safely resume this
+                # interaction later, so preserve the legacy bounded-cancellation
+                # behavior instead of leaving an untracked background job running.
+                try:
+                    client.interactions.cancel(id=interaction_id)
+                except Exception:
+                    pass
             raise TimeoutError(
                 f"{operation} exceeded the background wait limit of {GEMINI_BACKGROUND_MAX_WAIT}s "
-                f"for interaction {interaction_id}. The job ID was saved; rerun to resume polling."
+                f"for interaction {interaction_id}. "
+                + (
+                    "The job ID was saved; rerun to resume polling."
+                    if checkpoint_path is not None
+                    else "The untracked background job was cancelled when possible."
+                )
             )
 
         current = None
