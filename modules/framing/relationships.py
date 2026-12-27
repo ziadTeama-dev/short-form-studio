@@ -190,9 +190,20 @@ class HysteresisSelector:
             return SubjectSelection(None, [], False, "no subjects")
 
         def default_score(group: list[TrackedTarget]) -> float:
-            # Importance, weighted by how much we trust the identity.
+            # Importance and track trust remain the base. A diarization-linked
+            # speaker gets a bounded bonus so the camera can prefer the person
+            # actually speaking over a static listener.
             return sum(
-                max(0.05, t.importance) * (0.5 + 0.5 * t.persistence) for t in group
+                max(0.05, t.importance) * (0.5 + 0.5 * t.persistence)
+                + 0.36 * max(0.0, min(1.0, float(t.speaker_score)))
+                for t in group
+            )
+
+        def choose_primary(group: list[TrackedTarget]) -> TrackedTarget:
+            return max(
+                group,
+                key=lambda t: max(0.05, float(t.importance))
+                + 0.85 * max(0.0, min(1.0, float(t.speaker_score))),
             )
 
         scorer = score_fn or default_score
@@ -213,7 +224,7 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(best_group, key=lambda t: t.importance), best_group, True,
+                choose_primary(best_group), best_group, True,
                 "no incumbent on screen",
             )
 
@@ -221,7 +232,7 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(incumbent, key=lambda t: t.importance), incumbent, False,
+                choose_primary(incumbent), incumbent, False,
                 "incumbent retained",
             )
 
@@ -229,7 +240,7 @@ class HysteresisSelector:
             self._challenger_streak = 0
             self._challenger_id = None
             return SubjectSelection(
-                max(incumbent, key=lambda t: t.importance), incumbent, False,
+                choose_primary(incumbent), incumbent, False,
                 f"challenger lead {best_score - incumbent_score:.3f} below margin",
             )
 
@@ -244,11 +255,11 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(best_group, key=lambda t: t.importance), best_group, True,
+                choose_primary(best_group), best_group, True,
                 "challenger sustained a clear lead",
             )
 
         return SubjectSelection(
-            max(incumbent, key=lambda t: t.importance), incumbent, False,
+            choose_primary(incumbent), incumbent, False,
             f"challenger leading for {self._challenger_streak}/{self.switch_frames} frames",
         )
