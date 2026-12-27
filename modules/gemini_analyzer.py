@@ -25,7 +25,7 @@ from config import (
     GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
     GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING, GEMINI_RANK_TIMEOUT,
-    GEMINI_FALLBACK_MODELS, GEMINI_EXTRA_FALLBACK_MODELS,
+    GEMINI_FALLBACK_MODELS, GEMINI_EXTRA_FALLBACK_MODELS, GEMINI_HTTP_RETRY_ATTEMPTS,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .gemini_model_router import GeminiModelRouter, is_model_failover_error
@@ -34,6 +34,24 @@ from .content_types import CONTENT_TYPES, weighted_virality
 from .story_integrity import repair_story_boundaries
 from .observability import log_event
 from .video_processor import sample_candidate_frames
+
+
+def _gemini_http_options(api_version: str, timeout_ms: int) -> Any:
+    """Build explicit SDK retries for transient 408/429/5xx and network timeouts."""
+    from google.genai import types
+
+    return types.HttpOptions(
+        api_version=api_version,
+        timeout=int(timeout_ms),
+        retry_options=types.HttpRetryOptions(
+            attempts=GEMINI_HTTP_RETRY_ATTEMPTS,
+            initial_delay=1.0,
+            max_delay=30.0,
+            exp_base=2.0,
+            jitter=1.0,
+            http_status_codes=[408, 429, 500, 502, 503, 504],
+        ),
+    )
 
 
 class ScoredCandidate(BaseModel):
@@ -644,6 +662,7 @@ def _call_json(
             retries=retries,
             progress_callback=progress_callback,
             requested_model=model_name,
+            allow_timeout_failover=True,
         )
 
     last_error: Exception | None = None
@@ -2134,7 +2153,10 @@ def analyze_transcript(
     from google import genai
     client = genai.Client(
         api_key=api_key,
-        http_options={"api_version": GEMINI_API_VERSION, "timeout": max(GEMINI_TIMEOUT, GEMINI_RANK_TIMEOUT) * 1000},
+        http_options=_gemini_http_options(
+            GEMINI_API_VERSION,
+            max(GEMINI_TIMEOUT, GEMINI_RANK_TIMEOUT) * 1000,
+        ),
     )
     transcript_text = "\n".join(
         f"[{float(e.get('start', 0.0)):.2f}] {str(e.get('text', '')).strip()}"
