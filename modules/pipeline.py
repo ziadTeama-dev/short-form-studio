@@ -101,6 +101,7 @@ class PipelineOptions:
     tighten_pacing: bool = TIGHTEN_PACING_BY_DEFAULT
     clean_audio: bool = CLEAN_AUDIO_BY_DEFAULT
     audio_event_analysis_enabled: bool = True
+    agentic_video_enabled: bool = False
     visual_motion_analysis_enabled: bool = False
     export_subtitles: bool = EXPORT_SUBTITLES_BY_DEFAULT
     export_thumbnail: bool = EXPORT_THUMBNAIL_BY_DEFAULT
@@ -559,6 +560,8 @@ def _analyze_candidates(
         candidate_frame_dir=workspace / "analysis" / "candidate_frames",
         audio_events=audio_events,
         visual_events=visual_events,
+        max_clips=options.max_clips,
+        agentic_video_enabled=options.agentic_video_enabled,
     )
     segments = list(segments[: options.max_clips])
     if not segments:
