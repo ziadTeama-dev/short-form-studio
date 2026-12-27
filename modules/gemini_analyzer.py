@@ -1187,10 +1187,12 @@ def _background_json_for_model(
             last_status = status
 
         if status == "completed":
-            result = schema.model_validate_json(_interaction_text(current))
+            # A completed interaction cannot be polled into a different result.
+            # Remove its checkpoint even if output extraction/schema validation
+            # fails, so a later run does not loop forever on the same bad payload.
             if checkpoint_path is not None:
                 checkpoint_path.unlink(missing_ok=True)
-            return result
+            return schema.model_validate_json(_interaction_text(current))
         if status in {"failed", "cancelled", "canceled"}:
             if checkpoint_path is not None:
                 checkpoint_path.unlink(missing_ok=True)
