@@ -730,10 +730,11 @@ def _agentic_video_review(
         from google import genai
         client = genai.Client(
             api_key=api_key,
-            http_options={
-                "api_version": GEMINI_AGENTIC_API_VERSION,
-                "timeout": GEMINI_AGENTIC_TIMEOUT * 1000,
-            },
+            http_options=_gemini_http_options(
+                GEMINI_AGENTIC_API_VERSION,
+                GEMINI_AGENTIC_TIMEOUT * 1000,
+                retry_attempts=GEMINI_HTTP_RETRY_ATTEMPTS,
+            ),
         )
         _progress(progress_callback, "Uploading source video for Agentic Video Understanding…", 0.22)
         uploaded = client.files.upload(file=str(source))
