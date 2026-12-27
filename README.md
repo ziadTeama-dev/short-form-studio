@@ -20,6 +20,15 @@ A Streamlit app and Python CLI that turn YouTube videos or local uploads into sh
 - Set `GEMINI_AGENTIC_*` in `.env` to customize upload polling, request timeout, and the number of additional moments. `GEMINI_AGENTIC_VIDEO_ENABLED=true` only sets the UI checkbox default; it does **not** bypass the separate user consent checkbox. The SDK dependency is `google-genai>=2.34.0`.
 - Agentic Video requires a model/account/API combination that currently supports the feature. Google reported a service-side regression in October 2026 and later announced a fix; the static fallback remains necessary because provider availability can change. These additions are not a claim of measured retention or editorial-quality improvement; validate with rights-cleared test videos and the benchmark workflow.
 
+## Phase 2 extension — Speaker Intelligence (2026-12)
+
+- Speaker Intelligence is opt-in and runs locally at render time. It uses pyannote Community-1 to create anonymous source-local speaker turns, then correlates those turns with the existing per-shot face tracks using repeated lower-face motion.
+- A trustworthy speaker-to-face association gives that track a bounded score bonus in the existing HysteresisSelector. The existing predictive camera, shot resets, framing validation, and FFmpeg renderer remain the rendering path.
+- Speaker diarization runs once per source and is cached by source identity/version. For manual multi-segment timeline edits, source-time speaker turns are remapped into montage time before clip rendering.
+- If the optional package, gated model access, token, audio stream, or inference is unavailable, the job continues with the existing visual framing. The feature is disabled by default and never sends source audio to a diarization cloud API.
+- This first implementation uses conservative mouth-motion correlation; it is **not** a learned active-speaker model. It deliberately leaves off-screen and ambiguous speakers unmapped. Validate on licensed multi-speaker material, especially Egyptian Arabic, before relying on it.
+- Setup and constraints: see `docs/PHASE_2_SPEAKER_INTELLIGENCE.md`. Install `requirements-speaker-intelligence.txt`, accept the [Community-1 model conditions](https://huggingface.co/pyannote/speaker-diarization-community-1), and set `HF_TOKEN` in your local `.env`. Streamlit toggle: **Audio & extras → Local Speaker Intelligence**. CLI: `--speaker-intelligence`. CPU is the default; CUDA is opt-in.
+
 ## Reliability repair notes (2026-10)
 
 - Streamlit and CLI now call the same `modules.pipeline` core. The Streamlit flow exposes AI-ranked candidate previews and lets users include/exclude clips and edit start/end times before rendering.

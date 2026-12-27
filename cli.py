@@ -88,6 +88,7 @@ def _options_from_args(args: argparse.Namespace) -> PipelineOptions:
         clean_audio=args.clean_audio,
         audio_event_analysis_enabled=not args.no_audio_event_analysis,
         agentic_video_enabled=args.agentic_video,
+        speaker_intelligence_enabled=args.speaker_intelligence,
         visual_motion_analysis_enabled=args.visual_motion_analysis,
         export_subtitles=not args.no_subtitles,
         export_thumbnail=not args.no_thumbnail,
@@ -117,6 +118,7 @@ def _process_one(source: str, api_key: str, options: PipelineOptions, quiet: boo
             "clip_count": len(result.clips),
             "clip_paths": [c.path for c in result.clips],
             "render_failures": result.render_failures,
+            "speaker_intelligence": getattr(result, "speaker_intelligence", {}),
             "elapsed_s": round(time.time() - started, 1),
         }
     except (PipelineError, Exception) as exc:  # noqa: BLE001 - CLI boundary, must never crash the batch
@@ -141,6 +143,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-clips", type=int, default=min(6, MAX_CLIPS_TO_GENERATE))
     parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL)
     parser.add_argument("--agentic-video", action="store_true", help="upload the complete source video, including audio, to Gemini for Agentic video understanding; use only when authorized")
+    parser.add_argument("--speaker-intelligence", action="store_true", help="run optional local pyannote speaker diarization and diarization-guided face tracking; requires HF_TOKEN and the optional dependency set")
     parser.add_argument("--reframing", default="auto", choices=["auto", "center", "smooth_face", "dynamic_face", "hybrid"])
     parser.add_argument("--caption-preset", default="auto")
     parser.add_argument("--caption-theme", default=None)

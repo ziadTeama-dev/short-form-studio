@@ -171,12 +171,18 @@ class HysteresisSelector:
         self._incumbent_id: int | None = None
         self._challenger_id: int | None = None
         self._challenger_streak = 0
+        self._primary_id: int | None = None
+        self._primary_challenger_id: int | None = None
+        self._primary_challenger_streak = 0
 
     def reset(self) -> None:
-        """Clear incumbency -- call at a hard cut, where continuity is void."""
+        """Clear group and primary incumbency at a hard cut."""
         self._incumbent_id = None
         self._challenger_id = None
         self._challenger_streak = 0
+        self._primary_id = None
+        self._primary_challenger_id = None
+        self._primary_challenger_streak = 0
 
     def select(
         self,
@@ -186,14 +192,64 @@ class HysteresisSelector:
     ) -> SubjectSelection:
         groups = group_by_relationship(targets)
         if not groups:
-            self._incumbent_id = None
+            self.reset()
             return SubjectSelection(None, [], False, "no subjects")
 
         def default_score(group: list[TrackedTarget]) -> float:
-            # Importance, weighted by how much we trust the identity.
+            # Importance and track trust remain the base. A diarization-linked
+            # speaker gets a bounded bonus so the camera can prefer the person
+            # actually speaking over a static listener.
             return sum(
-                max(0.05, t.importance) * (0.5 + 0.5 * t.persistence) for t in group
+                max(0.05, t.importance) * (0.5 + 0.5 * t.persistence)
+                + 0.36 * max(0.0, min(1.0, float(t.speaker_score)))
+                for t in group
             )
+
+        def choose_primary(group: list[TrackedTarget]) -> TrackedTarget:
+            # Apply a second hysteresis inside a relationship group. Without
+            # this, two people in one two-shot can swap the primary crop on a
+            # single noisy mouth-motion sample even though group selection is
+            # stable. Audio can still move the camera to the speaker, but only
+            # after the same margin + consecutive-frame checks.
+            def primary_value(target: TrackedTarget) -> float:
+                return (
+                    max(0.05, float(target.importance))
+                    + 0.85 * max(0.0, min(1.0, float(target.speaker_score)))
+                )
+
+            best_primary = max(group, key=primary_value)
+            incumbent_primary = next(
+                (target for target in group if target.track_id == self._primary_id),
+                None,
+            )
+            if incumbent_primary is None:
+                self._primary_id = best_primary.track_id
+                self._primary_challenger_id = None
+                self._primary_challenger_streak = 0
+                return best_primary
+
+            if best_primary.track_id == self._primary_id:
+                self._primary_challenger_id = None
+                self._primary_challenger_streak = 0
+                return incumbent_primary
+
+            if primary_value(best_primary) < primary_value(incumbent_primary) + self.switch_margin:
+                self._primary_challenger_id = None
+                self._primary_challenger_streak = 0
+                return incumbent_primary
+
+            if self._primary_challenger_id == best_primary.track_id:
+                self._primary_challenger_streak += 1
+            else:
+                self._primary_challenger_id = best_primary.track_id
+                self._primary_challenger_streak = 1
+
+            if self._primary_challenger_streak >= self.switch_frames:
+                self._primary_id = best_primary.track_id
+                self._primary_challenger_id = None
+                self._primary_challenger_streak = 0
+                return best_primary
+            return incumbent_primary
 
         scorer = score_fn or default_score
         scored = sorted(((scorer(g), g) for g in groups), key=lambda z: z[0], reverse=True)
@@ -213,7 +269,7 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(best_group, key=lambda t: t.importance), best_group, True,
+                choose_primary(best_group), best_group, True,
                 "no incumbent on screen",
             )
 
@@ -221,7 +277,7 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(incumbent, key=lambda t: t.importance), incumbent, False,
+                choose_primary(incumbent), incumbent, False,
                 "incumbent retained",
             )
 
@@ -229,7 +285,7 @@ class HysteresisSelector:
             self._challenger_streak = 0
             self._challenger_id = None
             return SubjectSelection(
-                max(incumbent, key=lambda t: t.importance), incumbent, False,
+                choose_primary(incumbent), incumbent, False,
                 f"challenger lead {best_score - incumbent_score:.3f} below margin",
             )
 
@@ -244,11 +300,11 @@ class HysteresisSelector:
             self._challenger_id = None
             self._challenger_streak = 0
             return SubjectSelection(
-                max(best_group, key=lambda t: t.importance), best_group, True,
+                choose_primary(best_group), best_group, True,
                 "challenger sustained a clear lead",
             )
 
         return SubjectSelection(
-            max(incumbent, key=lambda t: t.importance), incumbent, False,
+            choose_primary(incumbent), incumbent, False,
             f"challenger leading for {self._challenger_streak}/{self.switch_frames} frames",
         )

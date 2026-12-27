@@ -114,6 +114,7 @@ class PipelineOptions:
     # Optional editorial preferences. Kept as plain JSON-compatible values so
     # Streamlit and CLI share the same backward-compatible pipeline interface.
     creator_brief: dict[str, Any] = field(default_factory=dict)
+    speaker_intelligence_enabled: bool = False
 
 
 @dataclass
@@ -138,6 +139,7 @@ class PipelineResult:
     clips: list[ClipResult] = field(default_factory=list)
     render_failures: list[str] = field(default_factory=list)
     shot_boundaries: list[float] = field(default_factory=list)
+    speaker_intelligence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -210,6 +212,7 @@ def _render_one_clip(
     source_id: str,
     options: PipelineOptions,
     platform_profile,
+    speaker_turns: list[dict[str, Any]] | None = None,
     source_has_audio: bool = True,
     source_duration: float | None = None,
 ) -> ClipResult:
@@ -233,6 +236,7 @@ def _render_one_clip(
     render_end = float(segment.end_time)
     render_transcript = clip_transcript
     render_shots = list(shot_boundaries)
+    render_speaker_turns = list(speaker_turns or [])
     source_to_montage = None
     temporary = TemporaryDirectory(prefix="shortform_timeline_", dir=str(TEMP_DIR)) if edit_ranges else None
     try:
@@ -246,6 +250,11 @@ def _render_one_clip(
             )
             render_start, render_end = 0.0, source_to_montage.output_duration
             render_transcript = source_to_montage.map_transcript(clip_transcript)
+            if render_speaker_turns:
+                from modules.speaker_intelligence import map_turns_through_timeline
+                render_speaker_turns = map_turns_through_timeline(
+                    render_speaker_turns, source_to_montage.segments,
+                )
             mapped_shots = [
                 mapped for boundary in shot_boundaries
                 if (mapped := source_to_montage.map_source_time(float(boundary))) is not None
@@ -272,6 +281,7 @@ def _render_one_clip(
             reframing_strategy=(options.reframing_override or "auto"),
             reframing_hint=getattr(segment, "reframing_strategy", None),
             shot_boundaries=render_shots,
+            speaker_turns=render_speaker_turns,
             content_type=getattr(segment, "content_type", None),
             normalize_loudness=options.normalize_loudness,
             tighten_pacing=options.tighten_pacing,
@@ -409,6 +419,7 @@ def _render_all(
     source_id: str,
     options: PipelineOptions,
     on_progress: ProgressCallback,
+    speaker_turns: list[dict[str, Any]] | None = None,
     source_has_audio: bool = True,
     source_duration: float | None = None,
 ) -> tuple[list[ClipResult], list[str]]:
@@ -426,6 +437,7 @@ def _render_all(
                 job_id=job_id, idx=idx, segment=segment, actual_video_path=actual_video_path,
                 transcript_for_render=transcript_for_render, shot_boundaries=shot_boundaries,
                 source_id=source_id, options=options, platform_profile=platform_profile,
+                speaker_turns=speaker_turns,
                 source_has_audio=source_has_audio, source_duration=source_duration,
             )
             return idx, clip, None
@@ -794,6 +806,9 @@ def render_prepared(
         prepared._consumed = False
         raise PipelineError("Select at least one candidate clip before rendering.")
     checked_segments: list[Any] = []
+    speaker_turns: list[dict[str, Any]] = []
+    speaker_report: dict[str, Any] = {"enabled": False, "status": "disabled"}
+
     for index, segment in enumerate(source_segments, start=1):
         start = float(getattr(segment, "start_time", -1))
         end = float(getattr(segment, "end_time", -1))
@@ -806,6 +821,58 @@ def render_prepared(
                 f"Candidate #{index} must be between {MIN_CLIP_DURATION:g} and {MAX_CLIP_DURATION:g} seconds."
             )
         checked_segments.append(_replace_segment_boundaries(segment, start, end))
+    if options.speaker_intelligence_enabled:
+        if not prepared.has_audio:
+            speaker_report = {
+                "enabled": True, "status": "fallback",
+                "reason": "The source has no audio stream.",
+            }
+        elif str(options.reframing_override or "auto").lower() != "auto":
+            speaker_report = {
+                "enabled": True, "status": "skipped",
+                "reason": "Speaker-guided selection is currently used by AUTO reframing; the selected manual mode was preserved.",
+            }
+        else:
+            on_progress(2, "Running optional local speaker diarization…")
+            try:
+                from modules.speaker_intelligence import diarize_video
+                speaker_turns, diarization_metadata = diarize_video(
+                    prepared.actual_video_path,
+                    Path(CACHE_DIR) / "speaker_intelligence",
+                    cache_key=prepared.source_id,
+                )
+                if speaker_turns:
+                    speaker_report = {
+                        "enabled": True, "status": "ready",
+                        **diarization_metadata,
+                    }
+                else:
+                    speaker_report = {
+                        "enabled": True, "status": "fallback",
+                        **diarization_metadata,
+                        "reason": "No speaker turns were found in the source audio.",
+                    }
+                log_event(
+                    "speaker_diarization_complete",
+                    job_id=prepared.job_id,
+                    status=speaker_report.get("status"),
+                    speaker_count=speaker_report.get("speaker_count", 0),
+                    turn_count=speaker_report.get("turn_count", 0),
+                    cache_hit=speaker_report.get("cache_hit", False),
+                )
+            except Exception as speaker_exc:
+                speaker_turns = []
+                speaker_report = {
+                    "enabled": True, "status": "fallback",
+                    "reason": f"{type(speaker_exc).__name__}: {str(speaker_exc)[:500]}",
+                }
+                log_event(
+                    "speaker_diarization_failed",
+                    job_id=prepared.job_id,
+                    error_type=type(speaker_exc).__name__,
+                    error=str(speaker_exc)[:500],
+                )
+
     try:
         transcript_for_render = prepared.caption_transcript or prepared.transcript
         clips, failures = _render_all(
@@ -814,6 +881,7 @@ def render_prepared(
             transcript_for_render=transcript_for_render,
             shot_boundaries=prepared.shot_boundaries, source_id=prepared.source_id,
             options=options, on_progress=on_progress,
+            speaker_turns=speaker_turns,
             source_has_audio=prepared.has_audio, source_duration=prepared.duration,
         )
         if not clips:
@@ -826,6 +894,7 @@ def render_prepared(
             job_id=prepared.job_id, info=prepared.info, source_id=prepared.source_id,
             platform=options.platform, clips=clips, render_failures=failures,
             shot_boundaries=prepared.shot_boundaries,
+            speaker_intelligence=speaker_report,
         )
     finally:
         remove_workspace(prepared.workspace)

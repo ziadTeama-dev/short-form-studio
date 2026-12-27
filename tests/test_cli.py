@@ -35,6 +35,8 @@ class TestArgParsing(unittest.TestCase):
         self.assertFalse(args.no_normalize_loudness)
         self.assertEqual(args.content_goal, "balanced/automatic")
         self.assertEqual(args.preferred_language, "auto")
+        self.assertFalse(args.speaker_intelligence)
+        self.assertFalse(cli._options_from_args(args).speaker_intelligence_enabled)
 
     def test_agentic_video_is_an_explicit_cli_opt_in(self):
         parser = cli.build_arg_parser()
@@ -46,6 +48,17 @@ class TestArgParsing(unittest.TestCase):
         self.assertTrue(opted_in_args.agentic_video)
         self.assertFalse(cli._options_from_args(default_args).agentic_video_enabled)
         self.assertTrue(cli._options_from_args(opted_in_args).agentic_video_enabled)
+
+    def test_speaker_intelligence_is_an_explicit_cli_opt_in(self):
+        parser = cli.build_arg_parser()
+        default_args = parser.parse_args(["--url", "https://youtube.com/watch?v=x"])
+        opted_in_args = parser.parse_args([
+            "--url", "https://youtube.com/watch?v=x", "--speaker-intelligence",
+        ])
+        self.assertFalse(default_args.speaker_intelligence)
+        self.assertTrue(opted_in_args.speaker_intelligence)
+        self.assertFalse(cli._options_from_args(default_args).speaker_intelligence_enabled)
+        self.assertTrue(cli._options_from_args(opted_in_args).speaker_intelligence_enabled)
 
 
 class TestBatchFileParsing(unittest.TestCase):

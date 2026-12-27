@@ -57,12 +57,15 @@ from config import (
     FRAMING_DECISION_SAMPLES,
     ALLOW_PADDING_FALLBACK,
     PADDING_BLUR_BACKGROUND,
+    SPEAKER_INTELLIGENCE_SAMPLE_FPS,
+    SPEAKER_INTELLIGENCE_MAX_SAMPLES,
 )
 from .platforms import PlatformProfile, get_platform_profile
 from .ffmpeg_utils import detect_letterbox_bars, find_ffmpeg, probe_media, run_command, validate_media_file
 from .shot_detector import shot_intervals
 from .reframing import CameraState, ReframeMode, estimate_camera_path, classify_content, perceive
 from .observability import log_event
+from .speaker_intelligence import active_speakers_at, map_speakers_to_faces
 from .edit_timeline import EditDecisionList
 from .framing import (
     CameraMotionConfig,
@@ -1143,7 +1146,8 @@ def plan_framing(
         return None, {"error": "invalid source dimensions"}
     source_ratio = src_w / float(src_h)
 
-    frame_dir = path.parent / "framing_plan_frames"
+    # Each concurrently rendered clip gets an isolated frame cache directory.
+    frame_dir = path.parent / "framing_plan_frames" / f"clip_{int(start * 1000)}_{int(end * 1000)}"
     paths = _extract_jpegs_batch(
         ffmpeg, path, float(start_time), float(end_time), frame_dir,
         max(8, int(samples)), width=480, crop_rect=crop_rect,
@@ -1210,6 +1214,140 @@ def plan_framing(
     return decision, telemetry
 
 
+
+def _bbox_iou_normalized(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix1, iy1 = max(ax, bx), max(ay, by)
+    ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    intersection = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    union = max(1e-9, aw * ah + bw * bh - intersection)
+    return intersection / union
+
+
+def _apply_speaker_evidence_to_shot(
+    shot_records: list[tuple[float, list[dict], Path]],
+    speaker_turns: list[dict[str, Any]],
+    shot_index: int,
+) -> tuple[list[tuple[float, list[dict]]], dict[str, Any]]:
+    """Annotate the same detections plan_shot will track with audio-confirmed speaker scores.
+
+    The shadow tracker is deliberately initialized with the same detections,
+    order and defaults as plan_shot. That makes its per-shot IDs reproducible
+    without changing the existing framing/tracking API.
+    """
+    if not shot_records or not speaker_turns:
+        return [(t, detections) for t, detections, _path in shot_records], {
+            "assignments": 0, "reason": "speaker turns or visual samples unavailable",
+        }
+
+    tracker = TargetTracker()
+    previous_mouth: dict[int, np.ndarray] = {}
+    previous_face: dict[int, np.ndarray] = {}
+    observations: list[dict[str, Any]] = []
+    frame_track_ids: list[dict[int, int]] = []
+
+    for timestamp, detections, frame_path in shot_records:
+        try:
+            frame = np.array(Image.open(frame_path).convert("RGB"))
+        except Exception:
+            # Keep the shadow tracker's ID lifecycle in sync with plan_shot,
+            # which still receives these detections even if the JPEG is unreadable.
+            tracker.update(detections)
+            frame_track_ids.append({})
+            continue
+
+        visible = tracker.update(detections)
+        fh, fw = frame.shape[:2]
+        indexed_tracks: dict[int, int] = {}
+        for detection_index, detection in enumerate(detections):
+            if str(detection.get("category", "")) != "face":
+                continue
+            bbox = tuple(float(value) for value in detection.get("bbox", (0, 0, 0, 0)))
+            matches = [
+                track for track in visible
+                if track.category == "face"
+            ]
+            if not matches:
+                continue
+            track = max(matches, key=lambda item: _bbox_iou_normalized(bbox, item.bbox))
+            overlap = _bbox_iou_normalized(bbox, track.bbox)
+            if overlap < 0.15:
+                continue
+
+            x = int(round(bbox[0] * fw))
+            y = int(round(bbox[1] * fh))
+            w = max(1, int(round(bbox[2] * fw)))
+            h = max(1, int(round(bbox[3] * fh)))
+            face_box = (x, y, w, h)
+            mouth_h = max(8, int(round(h * 0.34)))
+            mouth_w = max(8, int(round(w * 0.70)))
+            mouth_x = x + max(0, (w - mouth_w) // 2)
+            mouth_y = y + max(0, int(round(h * 0.58)))
+            mouth_box = (mouth_x, mouth_y, mouth_w, mouth_h)
+
+            mouth_motion = _normalized_roi_motion(
+                frame, mouth_box, previous_mouth.get(track.track_id), size=(48, 24),
+            )
+            full_motion = _normalized_roi_motion(
+                frame, face_box, previous_face.get(track.track_id), size=(48, 48),
+            )
+            previous_mouth[track.track_id] = frame[
+                max(0, mouth_y):min(fh, mouth_y + mouth_h),
+                max(0, mouth_x):min(fw, mouth_x + mouth_w),
+            ].copy()
+            previous_face[track.track_id] = frame[
+                max(0, y):min(fh, y + h),
+                max(0, x):min(fw, x + w),
+            ].copy()
+
+            # Subtract some whole-face movement so nods/head turns are less
+            # likely to masquerade as speech articulation.
+            speech_motion = max(0.0, min(1.0, mouth_motion - 0.30 * full_motion))
+            indexed_tracks[detection_index] = track.track_id
+            observations.append({
+                "timestamp": float(timestamp),
+                "shot_id": 0,
+                "track_id": int(track.track_id),
+                "mouth_motion": speech_motion,
+            })
+        frame_track_ids.append(indexed_tracks)
+
+    mapping = map_speakers_to_faces(observations, speaker_turns)
+    annotated: list[tuple[float, list[dict]]] = []
+    for record_index, (timestamp, detections, _frame_path) in enumerate(shot_records):
+        track_ids = frame_track_ids[record_index] if record_index < len(frame_track_ids) else {}
+        active = active_speakers_at(speaker_turns, timestamp)
+        speaker_score_by_track = {
+            int(mapping[(0, speaker_id)]["track_id"]):
+                float(mapping[(0, speaker_id)]["confidence"])
+            for speaker_id in active
+            if (0, speaker_id) in mapping
+        }
+        for detection_index, detection in enumerate(detections):
+            track_id = track_ids.get(detection_index)
+            detection["speaker_score"] = (
+                speaker_score_by_track.get(int(track_id), 0.0)
+                if track_id is not None else 0.0
+            )
+        annotated.append((float(timestamp), detections))
+
+    assignments = [
+        {
+            "speaker_id": speaker_id,
+            "face_track_id": int(item["track_id"]),
+            "confidence": float(item["confidence"]),
+        }
+        for (_shot_id, speaker_id), item in mapping.items()
+    ]
+    return annotated, {
+        "assignments": len(assignments),
+        "matches": assignments,
+        "unmapped_speakers": max(
+            0, len({turn["speaker_id"] for turn in speaker_turns}) - len(assignments)
+        ),
+    }
+
 def plan_framing_per_shot(
     input_path: str | Path,
     start_time: float,
@@ -1220,6 +1358,7 @@ def plan_framing_per_shot(
     crop_rect: tuple[int, int, int, int] | None = None,
     allow_padding: bool = True,
     reframing_hint: str | None = None,
+    speaker_turns: list[dict[str, Any]] | None = None,
 ) -> tuple[ClipFramingPlan | None, dict[str, Any]]:
     """Plan framing per shot: each shot gets its own decision and camera path.
 
@@ -1243,9 +1382,17 @@ def plan_framing_per_shot(
     duration = max(0.1, end - start)
     windows = split_into_shots(start, end, shot_boundaries)
 
-    frame_dir = path.parent / "framing_plan_frames"
+    # Concurrent clip renders must not delete or overwrite each other's samples.
+    frame_dir = path.parent / "framing_plan_frames" / f"clip_{int(start * 1000)}_{int(end * 1000)}"
+    sample_count = max(10, int(samples))
+    if speaker_turns:
+        desired_samples = int(duration * float(SPEAKER_INTELLIGENCE_SAMPLE_FPS)) + 1
+        sample_count = min(
+            int(SPEAKER_INTELLIGENCE_MAX_SAMPLES),
+            max(sample_count, desired_samples),
+        )
     frame_paths = _extract_jpegs_batch(
-        ffmpeg, path, start, end, frame_dir, max(10, int(samples)),
+        ffmpeg, path, start, end, frame_dir, sample_count,
         width=480, crop_rect=crop_rect,
     )
     if not frame_paths:
@@ -1253,7 +1400,7 @@ def plan_framing_per_shot(
 
     # Detect once per sampled frame, then bucket by shot. Detection is the
     # expensive part, so it must not be repeated per shot.
-    detections_by_time: list[tuple[float, list[dict]]] = []
+    detections_by_time: list[tuple[float, list[dict], Path]] = []
     prev_frame = None
     for i, frame_path in enumerate(frame_paths):
         try:
@@ -1275,7 +1422,7 @@ def plan_framing_per_shot(
                 "text_score": target.text_score,
                 "source": target.source,
             })
-        detections_by_time.append((absolute_t, detections))
+        detections_by_time.append((absolute_t, detections, Path(frame_path)))
         prev_frame = frame
 
     # Gemini's per-clip suggestion is a soft hint to the AUTO planner, not a
@@ -1292,23 +1439,55 @@ def plan_framing_per_shot(
     }
     plans: list[ShotPlan] = []
     for index, (shot_start, shot_end) in enumerate(windows):
-        shot_frames = [
-            (t - shot_start, dets) for t, dets in detections_by_time
+        shot_records = [
+            (t, dets, frame_path) for t, dets, frame_path in detections_by_time
             if shot_start <= t < shot_end or (index == len(windows) - 1 and t >= shot_start)
         ]
-        if not shot_frames:
+        used_nearest_frame = False
+        if not shot_records:
             # A shot too short to catch a sampled frame still needs a decision;
-            # fall back to the nearest available frame rather than skipping it.
+            # preserve the original zero-relative-time fallback. A neighbouring
+            # shot's face must never be associated with this shot's speaker turn.
             nearest = min(
                 detections_by_time,
-                key=lambda pair: abs(pair[0] - (shot_start + shot_end) / 2.0),
+                key=lambda item: abs(item[0] - (shot_start + shot_end) / 2.0),
                 default=None,
             )
-            shot_frames = [(0.0, nearest[1])] if nearest else [(0.0, [])]
+            shot_records = [(nearest[0], nearest[1], nearest[2])] if nearest else []
+            used_nearest_frame = bool(nearest)
+        if speaker_turns and shot_records and not used_nearest_frame:
+            absolute_shot_frames, speaker_alignment = _apply_speaker_evidence_to_shot(
+                shot_records, list(speaker_turns), index,
+            )
+            # Speaker matching uses absolute source timestamps; the camera
+            # planner consumes timestamps relative to this shot's start.
+            shot_frames = [
+                (timestamp - shot_start, detections)
+                for timestamp, detections in absolute_shot_frames
+            ]
+        elif used_nearest_frame:
+            shot_frames = [(0.0, shot_records[0][1])]
+            speaker_alignment = {
+                "assignments": 0,
+                "reason": "No frame sampled inside this shot; used adjacent-shot visual fallback.",
+            }
+        else:
+            shot_frames = [(t - shot_start, dets) for t, dets, _path in shot_records]
+            speaker_alignment = {"assignments": 0, "reason": "Speaker Intelligence disabled"}
+        if not shot_frames:
+            shot_frames = [(0.0, [])]
         plans.append(plan_shot(
             index, shot_start - start, shot_end - start, shot_frames, source_ratio,
             allow_padding=allow_padding, motion_config=motion_presets[hint],
         ))
+        if speaker_turns:
+            log_event(
+                "speaker_face_alignment",
+                shot_index=index,
+                assignments=speaker_alignment.get("assignments", 0),
+                unmapped_speakers=speaker_alignment.get("unmapped_speakers", 0),
+                matches=speaker_alignment.get("matches", []),
+            )
 
     plan = ClipFramingPlan(
         shots=plans,
@@ -1319,6 +1498,7 @@ def plan_framing_per_shot(
         "source_ratio": round(source_ratio, 4),
         "frames_analyzed": len(detections_by_time),
         "reframing_hint": hint,
+        "speaker_intelligence_enabled": bool(speaker_turns),
         **plan.summary(),
     }
     return plan, telemetry
@@ -1668,6 +1848,7 @@ def process_clip(
     reframing_strategy: str = "smooth_face",
     reframing_hint: str | None = None,
     shot_boundaries: list[float] | None = None,
+    speaker_turns: list[dict[str, Any]] | None = None,
     content_type: str | None = None,
     normalize_loudness: bool = True,
     tighten_pacing: bool = False,
@@ -1727,6 +1908,7 @@ def process_clip(
                 input_path, start, end, shot_boundaries=shot_boundaries,
                 samples=FRAMING_DECISION_SAMPLES, crop_rect=crop_rect,
                 allow_padding=ALLOW_PADDING_FALLBACK, reframing_hint=reframing_hint,
+                speaker_turns=speaker_turns,
             )
             if framing_plan is not None and framing_plan.shots:
                 log_event("framing_plan", **telemetry)

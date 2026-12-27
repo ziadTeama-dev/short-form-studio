@@ -96,6 +96,12 @@ TRACKING_MAX_PAN_PER_SAMPLE = 0.075
 TRACKING_SPEAKER_SWITCH_MARGIN = 0.12
 TRACKING_REACTION_BOOST = 0.18
 
+# Optional local Speaker Intelligence sampling. The feature is disabled unless
+# selected in the UI/CLI; these limits apply only to its audio/visual matching.
+SPEAKER_INTELLIGENCE_SAMPLE_FPS = min(3.0, max(0.5, float(os.getenv("SPEAKER_INTELLIGENCE_SAMPLE_FPS", "2.0"))))
+SPEAKER_INTELLIGENCE_MAX_SAMPLES = max(24, int(os.getenv("SPEAKER_INTELLIGENCE_MAX_SAMPLES", "180")))
+SPEAKER_INTELLIGENCE_DEVICE = os.getenv("SPEAKER_INTELLIGENCE_DEVICE", "cpu").strip().lower()
+
 
 # Scene / shot detection
 SHOT_DETECTION_THRESHOLD = float(os.getenv("SHOT_DETECTION_THRESHOLD", "0.30"))
