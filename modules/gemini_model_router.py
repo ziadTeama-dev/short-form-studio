@@ -46,10 +46,9 @@ def is_model_failover_error(exc: Exception) -> bool:
 
     if code == 429:
         global_limit_markers = (
-            "per day", "per_day", "daily limit", "daily quota",
+            "per day", "per_day", "perday", "daily", "daily limit", "daily quota",
             "spend cap", "billing", "prepay", "pre-paid", "payment",
-            "insufficient funds", "daily requests", "per_day", "per day",
-            "project daily quota", "account quota",
+            "insufficient funds", "project daily quota", "account quota",
         )
         if any(marker in message for marker in global_limit_markers):
             return False
@@ -58,7 +57,8 @@ def is_model_failover_error(exc: Exception) -> bool:
             "rate-limit", "too many requests", "requests per minute",
             "tokens per minute", "requests_per_minute", "tokens_per_minute",
             "quota exceeded for quota metric", "quota exceeded for metric",
-            "per_minute", "per minute", "per second", "rpm", "tpm",
+            "per_minute", "perminute", "per minute", "per_second", "persecond",
+            "per second", "rpm", "tpm",
         )
         return any(marker in message for marker in rate_limit_markers)
 
@@ -77,6 +77,16 @@ def is_model_failover_error(exc: Exception) -> bool:
         return any(marker in message for marker in model_markers) or (
             "model" in message and "not found" in message
         )
+
+    if code == 403:
+        # Skip only explicit per-model tier/access restrictions. A generic
+        # invalid key or project permission failure must remain visible.
+        tier_markers = (
+            "not available in your tier", "not available on your tier",
+            "requires a paid tier", "paid api tier", "free tier does not support",
+            "not accessible in this tier", "not authorized to use this model",
+        )
+        return "model" in message and any(marker in message for marker in tier_markers)
 
     return False
 
