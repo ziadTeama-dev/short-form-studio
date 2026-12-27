@@ -7,6 +7,7 @@ from modules.gemini_analyzer import (
     _build_analysis_cache_key,
     _candidate_overlaps_segments,
     _select_diverse_segments,
+    _verified_agentic_observations,
 )
 
 
@@ -123,3 +124,39 @@ def test_multi_clip_diversity_selection_preserves_distinct_candidates():
     selected = _select_diverse_segments(segments, 240.0, max_count=3)
     assert len(selected) == 3
     assert len({item.source_candidate_id for item in selected}) == 3
+
+
+
+def test_agentic_observations_must_match_candidate_id_and_timestamp_window():
+    from modules.gemini_analyzer import AgenticCandidateEvidence
+
+    candidates = [_candidate(10, 20.0, 40.0)]
+    observations = [
+        AgenticCandidateEvidence(
+            candidate_id=10, start_time=22.0, end_time=25.0,
+            visual_evidence="A visible reaction occurs in this interval",
+            audio_evidence="A distinct spoken response is audible",
+            context_evidence="The response follows the preceding question",
+            confidence=88,
+        ),
+        AgenticCandidateEvidence(
+            candidate_id=10, start_time=45.0, end_time=48.0,
+            visual_evidence="A different scene is visible",
+            audio_evidence="A different voice is audible",
+            context_evidence="This is outside the candidate interval",
+            confidence=91,
+        ),
+        AgenticCandidateEvidence(
+            candidate_id=999, start_time=22.0, end_time=25.0,
+            visual_evidence="An unlinked event",
+            audio_evidence="Unlinked audio",
+            context_evidence="No verified candidate mapping",
+            confidence=70,
+        ),
+    ]
+
+    verified = _verified_agentic_observations(observations, candidates)
+
+    assert len(verified) == 1
+    assert verified[0].candidate_id == 10
+    assert verified[0].start_time == 22.0
