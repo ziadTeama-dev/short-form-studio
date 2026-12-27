@@ -36,6 +36,17 @@ class TestArgParsing(unittest.TestCase):
         self.assertEqual(args.content_goal, "balanced/automatic")
         self.assertEqual(args.preferred_language, "auto")
 
+    def test_agentic_video_is_an_explicit_cli_opt_in(self):
+        parser = cli.build_arg_parser()
+        default_args = parser.parse_args(["--url", "https://youtube.com/watch?v=x"])
+        opted_in_args = parser.parse_args([
+            "--url", "https://youtube.com/watch?v=x", "--agentic-video",
+        ])
+        self.assertFalse(default_args.agentic_video)
+        self.assertTrue(opted_in_args.agentic_video)
+        self.assertFalse(cli._options_from_args(default_args).agentic_video_enabled)
+        self.assertTrue(cli._options_from_args(opted_in_args).agentic_video_enabled)
+
 
 class TestBatchFileParsing(unittest.TestCase):
     def test_skips_blank_lines_and_comments(self):

@@ -22,6 +22,9 @@ from config import (
     PREFERRED_MAX_CLIP_DURATION, GEMINI_TIMEOUT, GEMINI_API_VERSION, AI_CRITIC_RETRIES,
     GEMINI_BACKGROUND_CRITIQUE, GEMINI_BACKGROUND_POLL_SECONDS, GEMINI_BACKGROUND_MAX_WAIT,
     GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
+    GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
+    GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
+    GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .platforms import get_platform_profile
@@ -165,6 +168,31 @@ class FinalAnalysis(BaseModel):
     )
 
 
+class AgenticCandidateEvidence(BaseModel):
+    candidate_id: int = Field(ge=1)
+    start_time: float = Field(ge=0)
+    end_time: float = Field(ge=0)
+    visual_evidence: str = Field(min_length=2, max_length=350)
+    audio_evidence: str = Field(min_length=2, max_length=350)
+    context_evidence: str = Field(min_length=2, max_length=350)
+    confidence: int = Field(ge=1, le=100)
+
+
+class AgenticMissedMoment(BaseModel):
+    start_time: float = Field(ge=0)
+    end_time: float = Field(ge=0)
+    description: str = Field(min_length=3, max_length=240)
+    visual_evidence: str = Field(min_length=2, max_length=300)
+    audio_evidence: str = Field(min_length=2, max_length=300)
+    confidence: int = Field(ge=1, le=100)
+
+
+class AgenticVideoReview(BaseModel):
+    candidate_observations: list[AgenticCandidateEvidence] = Field(default_factory=list, max_length=35)
+    additional_moments: list[AgenticMissedMoment] = Field(default_factory=list, max_length=8)
+    limitations: str = Field(default="No material limitation reported.", min_length=2, max_length=400)
+
+
 def _analysis_cache_fingerprint() -> str:
     """Fingerprint source + output schemas so prompt/schema edits invalidate cache.
 
@@ -188,7 +216,7 @@ def _analysis_cache_fingerprint() -> str:
             digest.update(source_path.read_bytes())
         except OSError:
             digest.update(f"source-unavailable:{source_path.name}".encode("utf-8"))
-    for model in (ScoredCandidate, CandidateRanking, ViralSegment, FinalAnalysis):
+    for model in (ScoredCandidate, CandidateRanking, ViralSegment, FinalAnalysis, AgenticVideoReview):
         digest.update(json.dumps(model.model_json_schema(), sort_keys=True, ensure_ascii=False).encode("utf-8"))
     digest.update(json.dumps({
         "ai_prefilter_candidates": AI_PREFILTER_CANDIDATES,
@@ -199,6 +227,10 @@ def _analysis_cache_fingerprint() -> str:
         "candidate_frame_max": AI_CANDIDATE_FRAME_MAX,
         "min_clip_duration": MIN_CLIP_DURATION,
         "max_clip_duration": MAX_CLIP_DURATION,
+        "agentic_api_version": GEMINI_AGENTIC_API_VERSION,
+        "agentic_timeout": GEMINI_AGENTIC_TIMEOUT,
+        "agentic_min_video_seconds": GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
+        "agentic_max_new_candidates": GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
     }, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()[:16]
 
@@ -264,7 +296,13 @@ def _weighted_score(
 def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> list[ViralSegment]:
     duration_f = max(1.0, float(duration))
     valid: list[ViralSegment] = []
+    input_count = 0
+    invalid_time_count = 0
+    editorial_rejected_count = 0
+    story_rejected_count = 0
+    overlap_rejected_count = 0
     for seg in segments:
+        input_count += 1
         start = max(0.0, min(float(seg.start_time), max(0.0, duration_f - MIN_CLIP_DURATION)))
         end = max(start + 1.0, min(float(seg.end_time), duration_f))
         if end - start < MIN_CLIP_DURATION and duration_f >= MIN_CLIP_DURATION:
@@ -273,6 +311,7 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
         if end - start > MAX_CLIP_DURATION:
             end = min(duration_f, start + MAX_CLIP_DURATION)
         if end <= start:
+            invalid_time_count += 1
             continue
         seg.start_time = round(start, 2)
         seg.end_time = round(end, 2)
@@ -289,8 +328,10 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
         # Narrative completeness is a hard gate. A clip that is merely catchy
         # but leaves the viewer without the setup or payoff must never ship.
         if seg.editorial_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
+            editorial_rejected_count += 1
             continue
         if not seg.story_complete or seg.story_completeness_score < 80:
+            story_rejected_count += 1
             continue
         cleaned_curve: list[dict[str, float]] = []
         for point in seg.retention_curve:
@@ -318,7 +359,19 @@ def _normalize_segments(segments: Iterable[ViralSegment], duration: float) -> li
                 break
         if not overlap:
             unique.append(candidate)
-    return _select_diverse_segments(unique, duration_f, max_count=8)
+        else:
+            overlap_rejected_count += 1
+    normalized = _select_diverse_segments(unique, duration_f, max_count=8)
+    log_event(
+        "clip_normalization",
+        input_count=input_count,
+        invalid_time_count=invalid_time_count,
+        editorial_rejected_count=editorial_rejected_count,
+        story_rejected_count=story_rejected_count,
+        overlap_rejected_count=overlap_rejected_count,
+        output_count=len(normalized),
+    )
+    return normalized
 
 
 def _candidate_text(candidates: list[Candidate], transcript: list[dict[str, Any]] | None = None) -> str:
@@ -351,11 +404,16 @@ def _candidate_text(candidates: list[Candidate], transcript: list[dict[str, Any]
             after = after[:257].rsplit(" ", 1)[0] + "..."
         feature_text = ", ".join(f"{name}={value:.2f}" for name, value in c.signal_features)
         event_text = "; ".join(c.event_evidence) if c.event_evidence else "[none detected / not analyzed]"
+        evidence_label = (
+            "AGENTIC VIDEO OBSERVATIONS (model-derived, timestamped; verify against the source)"
+            if c.source_type == "agentic_video"
+            else "TIMESTAMPED AUDIO/VISUAL SIGNAL EVIDENCE (local heuristic only, not semantic detection)"
+        )
         lines.append(
             f"ID {c.candidate_id} | SOURCE={c.source_type} | CANDIDATE {c.start_time:.2f}-{c.end_time:.2f}s | "
             f"hook_hint={c.hook_hint:.2f} | density_hint={c.density_hint:.2f} | "
             f"local_signals={feature_text or '[not supplied]'}\n"
-            f"TIMESTAMPED AUDIO/VISUAL-SIGNAL EVIDENCE (heuristic only, not semantic detection): {event_text}\n"
+            f"{evidence_label}: {event_text}\n"
             f"SETUP BUFFER (-10s): {before or '[none]'}\n"
             f"MAIN: {excerpt}\n"
             f"PAYOFF BUFFER (+15s): {after or '[none]'}"
@@ -447,6 +505,292 @@ def _call_json(
                 raise RuntimeError(f"{operation} failed: {exc}") from exc
             time.sleep(AI_RETRY_BASE_SECONDS * (2 ** attempt))
     raise RuntimeError(f"{operation} failed after retries: {last_error}") from last_error
+
+
+
+def _agentic_video_review(
+    *,
+    api_key: str,
+    model_name: str,
+    video_path: str | Path,
+    candidates: list[Candidate],
+    video_duration: float,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> AgenticVideoReview | None:
+    """Upload and inspect the full video in Agentic mode; fail soft to regular analysis."""
+    source = Path(video_path)
+    if not source.is_file():
+        log_event("agentic_video_skipped", reason="source_video_missing")
+        return None
+    if float(video_duration) < GEMINI_AGENTIC_MIN_VIDEO_SECONDS:
+        log_event(
+            "agentic_video_skipped",
+            reason="source_below_minimum_duration",
+            source_duration=round(float(video_duration), 3),
+            minimum_duration=GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
+        )
+        _progress(
+            progress_callback,
+            f"Source is shorter than {GEMINI_AGENTIC_MIN_VIDEO_SECONDS}s; using standard video analysis to avoid Agentic overhead…",
+            0.36,
+        )
+        return None
+
+    client = None
+    uploaded = None
+    upload_name = None
+    try:
+        from google import genai
+        client = genai.Client(
+            api_key=api_key,
+            http_options={
+                "api_version": GEMINI_AGENTIC_API_VERSION,
+                "timeout": GEMINI_AGENTIC_TIMEOUT * 1000,
+            },
+        )
+        _progress(progress_callback, "Uploading source video for Agentic Video Understanding…", 0.22)
+        uploaded = client.files.upload(file=str(source))
+        upload_name = getattr(uploaded, "name", None)
+        if not upload_name or not getattr(uploaded, "uri", None):
+            raise RuntimeError("Gemini Files API did not return a usable video URI.")
+
+        deadline = time.monotonic() + GEMINI_AGENTIC_UPLOAD_MAX_WAIT
+        state = str(getattr(getattr(uploaded, "state", None), "name", getattr(uploaded, "state", ""))).upper()
+        while state in {"PROCESSING", "PENDING"}:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out while Gemini was processing the uploaded video.")
+            _progress(progress_callback, "Gemini is preparing the uploaded video…", 0.26)
+            time.sleep(GEMINI_AGENTIC_UPLOAD_POLL_SECONDS)
+            uploaded = client.files.get(name=upload_name)
+            state_value = getattr(uploaded, "state", None)
+            state = str(getattr(state_value, "name", state_value or "")).upper()
+        if state != "ACTIVE":
+            raise RuntimeError(f"Gemini video upload did not become ACTIVE (state={state or 'unknown'}).")
+
+        candidate_windows = [
+            {
+                "candidate_id": int(candidate.candidate_id),
+                "start_time": round(float(candidate.start_time), 2),
+                "end_time": round(float(candidate.end_time), 2),
+                "transcript_or_local_hint": str(candidate.text or "")[:260],
+            }
+            for candidate in candidates
+        ]
+        prompt = f"""
+Inspect this complete source video using Agentic Video Understanding. The source duration is {float(video_duration):.2f} seconds.
+Your job is to provide grounded audio-visual evidence for the supplied candidate windows and discover a small number of additional publishable moments that the local transcript/scene pass may have missed.
+
+For each supplied candidate, report what is actually observable in its exact time window:
+- visual_evidence: visible actions, expressions, scene/context, on-screen text, or explicitly "not clear";
+- audio_evidence: audible speech delivery, reaction, sound, or explicitly "not clear";
+- context_evidence: whether the moment makes sense in the larger source;
+- start_time and end_time: the exact sub-window in seconds where the observations are supported, wholly inside that candidate window;
+- confidence: confidence in these observations, not a virality probability.
+Use timestamps in seconds from the original source. Do not infer laughter, emotion, identity, or actions without direct evidence.
+
+Also search outside the supplied candidate windows for up to {GEMINI_AGENTIC_MAX_NEW_CANDIDATES} distinct additional moments. Return only moments that could plausibly form a self-contained short clip, with start/end times, direct visual/audio evidence, concise description, and confidence. Keep every interval within the source, at least {MIN_CLIP_DURATION} seconds and no longer than {MAX_CLIP_DURATION} seconds. Do not duplicate or substantially overlap supplied candidate windows. Do not invent dialogue or facts.
+
+Return structured JSON matching the requested schema. If no additional moment is justified, return an empty additional_moments list. Never fabricate missing evidence.
+SUPPLIED CANDIDATE WINDOWS:
+{json.dumps(candidate_windows, ensure_ascii=False)}
+""".strip()
+
+        _progress(progress_callback, "Inspecting candidate windows and searching for missed moments with Gemini Agentic Video…", 0.30)
+        interaction = client.interactions.create(
+            model=model_name,
+            input=[
+                {
+                    "type": "video",
+                    "uri": uploaded.uri,
+                    "mime_type": getattr(uploaded, "mime_type", None) or "video/mp4",
+                    "processing": "agentic",
+                },
+                {"type": "text", "text": prompt},
+            ],
+            store=False,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _gemini_schema(AgenticVideoReview),
+            },
+        )
+        review = AgenticVideoReview.model_validate_json(_interaction_text(interaction))
+        review.candidate_observations = _verified_agentic_observations(
+            review.candidate_observations, candidates,
+        )
+        review.additional_moments = review.additional_moments[:GEMINI_AGENTIC_MAX_NEW_CANDIDATES]
+        log_event(
+            "agentic_video_analysis_complete",
+            model=model_name,
+            source_duration=round(float(video_duration), 3),
+            candidates_inspected=len(review.candidate_observations),
+            additional_moments=len(review.additional_moments),
+            limitations=review.limitations[:300],
+        )
+        _progress(progress_callback, "Agentic Video inspection complete; merging evidence with local candidates…", 0.36)
+        return review
+    except Exception as exc:
+        # This feature is explicitly optional. API/model/account failures must never
+        # block the existing transcript + candidate-frame pipeline.
+        log_event(
+            "agentic_video_analysis_failed",
+            model=model_name,
+            error_type=type(exc).__name__,
+            error=str(exc)[:400],
+        )
+        _progress(
+            progress_callback,
+            f"Agentic Video unavailable ({type(exc).__name__}); falling back to standard analysis…",
+            0.36,
+        )
+        return None
+    finally:
+        if client is not None and upload_name:
+            try:
+                client.files.delete(name=upload_name)
+                log_event("agentic_video_upload_deleted", file_name=str(upload_name))
+            except Exception as cleanup_exc:
+                log_event(
+                    "agentic_video_upload_cleanup_failed",
+                    file_name=str(upload_name),
+                    error=str(cleanup_exc)[:300],
+                )
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception as close_exc:
+                log_event("agentic_video_client_close_failed", error=str(close_exc)[:240])
+
+
+def _verified_agentic_observations(
+    observations: list[AgenticCandidateEvidence],
+    candidates: list[Candidate],
+) -> list[AgenticCandidateEvidence]:
+    """Keep only timestamped observations that fall inside their claimed candidate windows."""
+    candidate_windows = {
+        int(candidate.candidate_id): (float(candidate.start_time), float(candidate.end_time))
+        for candidate in candidates
+    }
+    verified: list[AgenticCandidateEvidence] = []
+    for item in observations:
+        window = candidate_windows.get(int(item.candidate_id))
+        if window is None:
+            continue
+        try:
+            observed_start = float(item.start_time)
+            observed_end = float(item.end_time)
+        except (TypeError, ValueError):
+            continue
+        # Allow a small margin for timestamp rounding, never a different scene.
+        if (
+            not math.isfinite(observed_start)
+            or not math.isfinite(observed_end)
+            or observed_end <= observed_start
+            or observed_start < window[0] - 0.5
+            or observed_end > window[1] + 0.5
+        ):
+            continue
+        verified.append(item)
+    return verified
+
+
+def _format_agentic_evidence(
+    review: AgenticVideoReview | None,
+    candidates: list[Candidate],
+) -> str:
+    if review is None:
+        return "Agentic Video evidence: unavailable or disabled; do not infer additional visual/audio facts."
+    known_ids = {int(candidate.candidate_id) for candidate in candidates}
+    lines = [
+        "AGENTIC VIDEO EVIDENCE (model observations tied to the original source; verify against candidate timestamps):"
+    ]
+    for item in review.candidate_observations:
+        if int(item.candidate_id) not in known_ids:
+            continue
+        lines.append(
+            f"Candidate {item.candidate_id} ({item.start_time:.2f}-{item.end_time:.2f}s): "
+            f"visual={item.visual_evidence}; audio={item.audio_evidence}; "
+            f"context={item.context_evidence}; observation_confidence={item.confidence}/100."
+        )
+    lines.append(f"Agentic analysis limitations: {review.limitations}")
+    return "\n".join(lines)
+
+
+def _agentic_candidates(
+    review: AgenticVideoReview | None,
+    candidates: list[Candidate],
+    transcript: list[dict[str, Any]],
+    video_duration: float,
+) -> list[Candidate]:
+    """Convert only valid, source-bounded Agentic discoveries into local Candidate objects."""
+    if review is None or GEMINI_AGENTIC_MAX_NEW_CANDIDATES <= 0:
+        return []
+    next_id = max((int(candidate.candidate_id) for candidate in candidates), default=0) + 1
+    added: list[Candidate] = []
+    for moment in review.additional_moments:
+        try:
+            start = float(moment.start_time)
+            end = float(moment.end_time)
+            confidence = max(1, min(100, int(moment.confidence)))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        start = max(0.0, start)
+        end = min(float(video_duration), end)
+        if end - start < MIN_CLIP_DURATION or end - start > MAX_CLIP_DURATION or end <= start:
+            continue
+        # Reject near-duplicates of local discoveries before asking the ranking model
+        # to spend tokens on them. Later source-ID and interval checks remain in force.
+        duplicate = False
+        for existing in [*candidates, *added]:
+            intersection = max(0.0, min(end, existing.end_time) - max(start, existing.start_time))
+            union = max(end, existing.end_time) - min(start, existing.start_time)
+            if union > 0 and intersection / union >= 0.55:
+                duplicate = True
+                break
+        if duplicate:
+            continue
+
+        transcript_parts: list[str] = []
+        for item in transcript:
+            try:
+                cue_start = float(item.get("start", 0.0) or 0.0)
+                cue_end = cue_start + max(0.05, float(item.get("duration", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                continue
+            cue_text = str(item.get("text", "")).strip()
+            if cue_text and cue_start <= end and cue_end >= start:
+                transcript_parts.append(cue_text)
+        transcript_text = " ".join(transcript_parts).strip()
+        hint = str(moment.description).strip()
+        candidate_text = transcript_text or f"[Agentic visual/audio moment: {hint}]"
+        evidence = (
+            f"Agentic visual evidence ({start:.2f}-{end:.2f}s): {moment.visual_evidence}",
+            f"Agentic audio evidence ({start:.2f}-{end:.2f}s): {moment.audio_evidence}",
+        )
+        added.append(Candidate(
+            candidate_id=next_id,
+            start_time=round(start, 2),
+            end_time=round(end, 2),
+            text=candidate_text[:900],
+            hook_hint=confidence / 100.0,
+            density_hint=confidence / 100.0,
+            source_type="agentic_video",
+            signal_features=(("agentic_observation_confidence", confidence / 100.0),),
+            event_evidence=evidence,
+        ))
+        next_id += 1
+    return added
+
+
+def _candidate_overlaps_segments(candidate: Candidate, segments: list[ViralSegment], threshold: float = 0.45) -> bool:
+    for segment in segments:
+        intersection = max(0.0, min(float(candidate.end_time), float(segment.end_time)) - max(float(candidate.start_time), float(segment.start_time)))
+        union = max(float(candidate.end_time), float(segment.end_time)) - min(float(candidate.start_time), float(segment.start_time))
+        if union > 0 and intersection / union >= threshold:
+            return True
+    return False
 
 
 def _progress(callback: Callable[[str, float], None] | None, message: str, fraction: float) -> None:
@@ -784,6 +1128,8 @@ def _build_analysis_cache_key(
     creator_brief: dict[str, Any] | None,
     audio_events: list[dict[str, Any]] | None = None,
     visual_events: list[dict[str, Any]] | None = None,
+    max_clips: int = 8,
+    agentic_video_enabled: bool = False,
 ) -> str:
     """Fingerprint every known input that can affect candidate analysis."""
     if not video_id:
@@ -828,6 +1174,8 @@ def _build_analysis_cache_key(
         "max_clip_duration": MAX_CLIP_DURATION,
         "visual_strategy": "candidate-evidence-v3-multimodal-signals",
         "story_integrity_strategy": "bounded-reversible-boundary-integrity-v1",
+        "requested_max_clips": max(1, min(8, int(max_clips))),
+        "agentic_video_enabled": bool(agentic_video_enabled),
     }
     digest = hashlib.sha256(json.dumps(
         context, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
@@ -1343,6 +1691,8 @@ def analyze_transcript(
     candidate_frame_dir: str | Path | None = None,
     audio_events: list[dict[str, Any]] | None = None,
     visual_events: list[dict[str, Any]] | None = None,
+    max_clips: int = 8,
+    agentic_video_enabled: bool = False,
 ) -> list[ViralSegment]:
     """Run candidate generation → scoring → AI critic/refinement."""
     if not api_key:
@@ -1353,6 +1703,7 @@ def analyze_transcript(
     profile = get_platform_profile(platform)
     cache_root = Path(cache_dir) if cache_dir else None
     normalized_brief = _normalize_creator_brief(creator_brief)
+    requested_clip_count = max(1, min(8, int(max_clips)))
     cache_key = _build_analysis_cache_key(
         video_id=video_id,
         model_name=model_name,
@@ -1365,12 +1716,15 @@ def analyze_transcript(
         creator_brief=normalized_brief,
         audio_events=audio_events,
         visual_events=visual_events,
+        max_clips=requested_clip_count,
+        agentic_video_enabled=agentic_video_enabled,
     )
     if cache_root and cache_key:
         path = _analysis_cache_path(cache_root, cache_key)
         if path.exists():
             try:
-                return _normalize_segments(FinalAnalysis.model_validate_json(path.read_text(encoding="utf-8")).segments, video_duration)
+                cached = _normalize_segments(FinalAnalysis.model_validate_json(path.read_text(encoding="utf-8")).segments, video_duration)
+                return _select_diverse_segments(cached, video_duration, max_count=requested_clip_count)
             except Exception:
                 pass
 
@@ -1385,15 +1739,46 @@ def analyze_transcript(
         audio_events=audio_events,
         visual_events=visual_events,
     )
-    if len(candidates) < 3:
-        if transcript_data:
-            message = "Insufficient evidence: could not generate three distinct candidate moments from the available transcript and shot boundaries. Try a longer source."
-        else:
-            message = "Insufficient visual evidence: too few distinct scene windows were detected to judge this source reliably. Try a longer video with more usable visual variation. No filler clips were created."
-        raise RuntimeError(message)
     original_candidate_count = len(candidates)
     candidates = _prefilter_candidates(candidates, AI_PREFILTER_CANDIDATES, creator_brief=normalized_brief)
     _progress(progress_callback, f"Prefiltered {original_candidate_count} candidates → {len(candidates)} AI candidates…", 0.18)
+    log_event(
+        "clip_analysis_stage",
+        stage="candidate_prefilter",
+        discovered=original_candidate_count,
+        retained=len(candidates),
+        requested_clips=requested_clip_count,
+    )
+
+    agentic_review = None
+    if agentic_video_enabled:
+        agentic_review = _agentic_video_review(
+            api_key=api_key,
+            model_name=model_name,
+            video_path=video_path or "",
+            candidates=candidates,
+            video_duration=video_duration,
+            progress_callback=progress_callback,
+        )
+        extra_candidates = _agentic_candidates(agentic_review, candidates, transcript_data, video_duration)
+        if extra_candidates:
+            candidates.extend(extra_candidates)
+            log_event(
+                "agentic_candidates_added",
+                added=len(extra_candidates),
+                candidate_ids=[item.candidate_id for item in extra_candidates],
+            )
+    agentic_evidence_text = _format_agentic_evidence(agentic_review, candidates)
+
+    if len(candidates) < 3:
+        if transcript_data:
+            message = "Insufficient evidence: could not generate three distinct candidate moments from the available transcript and shot boundaries."
+        else:
+            message = "Insufficient visual evidence: too few distinct scene windows were detected to judge this source reliably."
+        if agentic_video_enabled and agentic_review is None:
+            message += " Agentic Video was unavailable and the standard-analysis fallback did not find enough candidates."
+        message += " Try a longer or clearer source. No filler clips were created."
+        raise RuntimeError(message)
 
     from google import genai
     client = genai.Client(
@@ -1436,7 +1821,7 @@ Prioritize:
 - emotional intensity
 - information density
 - avoid repetition and weak endings
-- visual potential is UNKNOWN in this text-first pass; do not infer what a candidate looks like from source-wide frames
+- do not infer visual events from source-wide overview frames; when Agentic Video evidence is supplied, use only its timestamped, candidate-linked observations and keep its confidence/uncertainty visible
 - acoustic energy events are numeric signal heuristics only; a spike is NOT proof of laughter, cheering, excitement, an impact, or any semantic cause
 - optical-flow motion events are sparse visual heuristics only; a motion spike is NOT proof of a specific action, object interaction, reaction, or gameplay event
 
@@ -1461,7 +1846,7 @@ PLATFORM GUIDANCE: {profile.ai_guidance}
 VISUAL SHOT ANALYSIS:
 {shot_context}
 
-TEXT-FIRST DISCOVERY PASS: global overview frames are deliberately withheld from this candidate-ranking request because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. Do not make candidate-specific visual claims during this pass. Any audio or optical-flow event in candidate notes is a numeric heuristic with unknown cause, not laughter/emotion/action/event classification.
+CANDIDATE RANKING PASS: global overview frames are deliberately withheld because they are not tied to candidate timestamps. Candidate-specific frames will be attached in the final critique after shortlisting. If Agentic Video evidence is present, it is the only permitted candidate-specific audio/visual observation in this pass and must be used with its exact timestamp and confidence. Any local audio or optical-flow signal remains a numeric heuristic with unknown cause, not laughter/emotion/action/event classification.
 
 CANDIDATES WITH NARRATIVE BUFFERS:
 {_candidate_text(candidates, transcript_data)}
@@ -1469,9 +1854,11 @@ CANDIDATES WITH NARRATIVE BUFFERS:
 FULL TRANSCRIPT (timestamped):
 {transcript_text}
 
+{agentic_evidence_text}
+
 Use the timestamped transcript and candidate buffers as the source of truth. Do not invent missing dialogue.
 
-Do not make candidate-specific face, speaker, action, or composition claims in this text-only ranking pass. Those decisions are reserved for the final critique when candidate-aligned frames are attached.
+Do not make candidate-specific face, speaker, action, or composition claims unless supported by the candidate's timestamped Agentic Video evidence. Final visual/reframing decisions remain with the critic and candidate-aligned frames.
 """.strip()
 
     if visual_first_mode:
@@ -1494,7 +1881,15 @@ Do not make candidate-specific face, speaker, action, or composition claims in t
         # quietly influence shortlist selection without evidence.
         _neutralize_unobserved_ranking_visual_scores(ranking)
         _progress(progress_callback, "Text-first candidate ranking complete…", 0.48)
-        shortlisted = _ordered_ranked_candidates(ranking, candidates)
+        ranked_candidates = _ordered_ranked_candidates(ranking, candidates)
+        log_event(
+            "clip_analysis_stage",
+            stage="candidate_ranking",
+            scored=len(ranking.candidates),
+            valid_ranked=len(ranked_candidates),
+            requested_clips=requested_clip_count,
+        )
+        shortlisted = ranked_candidates
         if len(shortlisted) < 3:
             raise RuntimeError(
                 "Gemini ranking returned fewer than 3 distinct valid candidate IDs. "
@@ -1506,6 +1901,14 @@ Do not make candidate-specific face, speaker, action, or composition claims in t
             "Fewer than 3 candidate windows are available for final critique. "
             "Check transcription/shot detection and retry with a different source or local transcript."
         )
+    critic_agentic_evidence_text = _format_agentic_evidence(agentic_review, shortlisted)
+    log_event(
+        "clip_analysis_stage",
+        stage="shortlist",
+        count=len(shortlisted),
+        candidate_ids=[int(candidate.candidate_id) for candidate in shortlisted],
+        requested_clips=requested_clip_count,
+    )
 
     candidate_frame_evidence: list[dict[str, Any]] = []
     frame_candidates = _frame_sampling_candidates(
@@ -1543,14 +1946,15 @@ Do not make candidate-specific face, speaker, action, or composition claims in t
 
     critic_prompt = f"""
 You are the final quality-control editor for short-form clips.
-Review the shortlisted candidates and output 0–8 publishable clips. It is valid and preferred to return an empty list when none meets the quality gate. Do not fill a quota with weak moments.
+Review the shortlisted candidates and return up to {requested_clip_count} publishable clips. When enough distinct candidates genuinely pass every quality gate, return as many as the requested count; do not stop after selecting only the single strongest moment. Returning fewer is correct only when the remaining candidates are weak, duplicate, unsupported, or incomplete. Never fill a quota with weak moments.
 
 CREATOR BRIEF:
 {_creator_brief_text(normalized_brief)}
 
 CANDIDATE VISUAL EVIDENCE STATUS:
 {visual_evidence_note}
-For any visual judgement, use only frames explicitly labeled for that candidate. Scene-change windows are discovery proxies, not proof of emotion, laughter, cheering, action, or story meaning.
+{critic_agentic_evidence_text}
+For any static-frame visual judgement, use only frames explicitly labeled for that candidate. Agentic observations may provide additional audio/video context, but must remain tied to their reported source timestamps and must not be treated as certainty when confidence is low. Scene-change windows are discovery proxies, not proof of emotion, laughter, cheering, action, or story meaning.
 
 For each final clip:
 1. Set source_candidate_id to the exact ID of the shortlist candidate that grounds the selection; never invent an ID.
@@ -1572,7 +1976,7 @@ For each final clip:
 17. Use center for static/wide compositions where tracking would add unnecessary motion.
 18. Use smooth_face for normal talking-head content; use dynamic_face only when subject movement is substantial.
 19. Use hybrid when movement is meaningful but a fully locked face-following crop would feel distracting.
-20. If this candidate has no attached frame, do not claim a visible subject, active speaker, or visual payoff; choose a conservative framing default and say evidence is unavailable.
+20. If this candidate has no attached frame and no Agentic visual evidence, do not claim a visible subject, active speaker, or visual payoff; choose a conservative framing default and say evidence is unavailable.
 21. reframing_reason must briefly explain the visual choice without inventing events.
 22. Choose ONE caption_preset for the clip based on the actual content, pacing, tone, speaker style, language, and visual energy. The goal is to choose the most natural caption treatment, not always the most dramatic one.
 - normal: traditional subtitle presentation; use for calm, informational, formal, or low-energy content where effects would distract.
@@ -1671,19 +2075,129 @@ Use the timestamped transcript context and buffers as the source of truth. You m
     # Keep only outputs whose claimed candidate ID maps to a shortlist window and
     # whose actual time interval overlaps that window. This prevents cross-wired
     # IDs/timestamps from silently reaching the editor or export manifest.
-    final.segments = _validate_source_candidate_mapping(final.segments, shortlisted)
-    _apply_visual_evidence_constraints(final.segments, candidate_frame_evidence, shortlisted)
-    if not final.segments:
-        reason = str(final.decision_reason or "No shortlisted moment passed the quality gate.").strip()
-        raise RuntimeError(f"No publishable clips found. {reason}")
+    initial_segments = _validate_source_candidate_mapping(final.segments, shortlisted)
+    _apply_visual_evidence_constraints(initial_segments, candidate_frame_evidence, shortlisted)
     _progress(progress_callback, "AI critique complete; validating story completeness and boundaries…", 0.76)
-    normalized = _refine_boundaries(final.segments, transcript_data, video_duration)
+    normalized = _refine_boundaries(initial_segments, transcript_data, video_duration)
+    log_event(
+        "clip_analysis_stage",
+        stage="first_critic_validation",
+        critic_outputs=len(final.segments),
+        provenance_valid=len(initial_segments),
+        story_valid=len(normalized),
+        requested_clips=requested_clip_count,
+    )
+
+    # Recovery pass: re-check candidates the first critic did not select, but
+    # never re-use an already attempted candidate or an interval overlapping a
+    # retained clip. The same story and provenance gates still apply.
+    if len(normalized) < requested_clip_count:
+        attempted_ids = {
+            int(segment.source_candidate_id)
+            for segment in initial_segments
+            if int(getattr(segment, "source_candidate_id", 0) or 0) > 0
+        }
+        backup_candidates = [
+            candidate for candidate in shortlisted
+            if int(candidate.candidate_id) not in attempted_ids
+            and not _candidate_overlaps_segments(candidate, initial_segments)
+        ]
+        remaining_slots = requested_clip_count - len(normalized)
+        if backup_candidates and remaining_slots > 0:
+            _progress(
+                progress_callback,
+                f"First pass produced {len(normalized)} valid clips; re-evaluating {len(backup_candidates)} unused candidates for up to {remaining_slots} more…",
+                0.82,
+            )
+            backup_ids = {int(candidate.candidate_id) for candidate in backup_candidates}
+            backup_evidence = [
+                item for item in candidate_frame_evidence
+                if int(item.get("candidate_id", -1)) in backup_ids
+            ]
+            backup_visual_note = _candidate_visual_evidence_note(backup_evidence, backup_candidates)
+            retry_prompt = critic_prompt.replace(
+                visual_evidence_note,
+                backup_visual_note,
+            ).replace(
+                critic_agentic_evidence_text,
+                _format_agentic_evidence(agentic_review, backup_candidates),
+            ).replace(
+                _candidate_text(shortlisted, transcript_data),
+                _candidate_text(backup_candidates, transcript_data),
+            ).replace(
+                _relevant_transcript(transcript_data, shortlisted),
+                _relevant_transcript(transcript_data, backup_candidates),
+            )
+            already_kept = [
+                {
+                    "candidate_id": int(segment.source_candidate_id),
+                    "start_time": round(float(segment.start_time), 2),
+                    "end_time": round(float(segment.end_time), 2),
+                }
+                for segment in normalized
+            ]
+            retry_prompt += (
+                f"\n\nSECOND-PASS RECOVERY: The first pass retained {len(normalized)} valid clips "
+                f"and the user requested {requested_clip_count}. Evaluate ONLY the candidate IDs in the "
+                f"alternate shortlist above, and return at most {remaining_slots} additional clips. "
+                f"Do not return these already retained IDs or overlapping intervals: {json.dumps(already_kept)}. "
+                "Do not lower story-completeness or evidence standards. If no additional candidate qualifies, return an empty list."
+            )
+            retry_parts: list[dict[str, Any]] = [{"type": "text", "text": retry_prompt}]
+            retry_parts.extend(_candidate_frame_parts(backup_evidence))
+            try:
+                retry_final = _call_json(
+                    client, model_name, retry_parts, FinalAnalysis,
+                    retries=1,
+                    operation="Gemini backup candidate critique",
+                )
+                retry_raw = retry_final.segments if retry_final.source_decision not in {"REJECT", "INSUFFICIENT_EVIDENCE"} else []
+                if retry_final.source_decision == "REVIEW":
+                    for segment in retry_raw:
+                        if segment.editorial_decision == "KEEP":
+                            segment.editorial_decision = "REVIEW"
+                retry_mapped = _validate_source_candidate_mapping(retry_raw, backup_candidates)
+                _apply_visual_evidence_constraints(retry_mapped, backup_evidence, backup_candidates)
+                retry_normalized = _refine_boundaries(retry_mapped, transcript_data, video_duration)
+                normalized = _normalize_segments(
+                    [*normalized, *retry_normalized],
+                    video_duration,
+                )
+                log_event(
+                    "clip_analysis_stage",
+                    stage="backup_critic_validation",
+                    backup_candidates=len(backup_candidates),
+                    retry_outputs=len(retry_raw),
+                    provenance_valid=len(retry_mapped),
+                    story_valid=len(retry_normalized),
+                    total_valid=len(normalized),
+                    requested_clips=requested_clip_count,
+                )
+            except Exception as retry_exc:
+                # Backup review is best-effort; never discard valid first-pass clips.
+                log_event(
+                    "backup_critic_failed",
+                    error_type=type(retry_exc).__name__,
+                    error=str(retry_exc)[:400],
+                    retained_first_pass=len(normalized),
+                )
+
+    normalized = _select_diverse_segments(normalized, video_duration, max_count=requested_clip_count)
     _progress(progress_callback, f"Final validation complete: {len(normalized)} complete-story clips survived…", 0.90)
 
     if not normalized:
         reason = str(final.decision_reason or "No moment survived story-integrity and boundary validation.").strip()
         raise RuntimeError(f"No publishable clips survived final validation. {reason}")
 
+    log_event(
+        "clip_analysis_stage",
+        stage="analysis_complete",
+        discovered=original_candidate_count,
+        candidates_after_agentic=len(candidates),
+        shortlisted=len(shortlisted),
+        returned=len(normalized),
+        requested_clips=requested_clip_count,
+    )
     if cache_root and cache_key:
         _write_analysis_cache(_analysis_cache_path(cache_root, cache_key), normalized)
     return normalized

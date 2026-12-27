@@ -101,6 +101,7 @@ class PipelineOptions:
     tighten_pacing: bool = TIGHTEN_PACING_BY_DEFAULT
     clean_audio: bool = CLEAN_AUDIO_BY_DEFAULT
     audio_event_analysis_enabled: bool = True
+    agentic_video_enabled: bool = False
     visual_motion_analysis_enabled: bool = False
     export_subtitles: bool = EXPORT_SUBTITLES_BY_DEFAULT
     export_thumbnail: bool = EXPORT_THUMBNAIL_BY_DEFAULT
@@ -542,6 +543,7 @@ def _analyze_candidates(
     def analysis_progress(message: str, fraction: float) -> None:
         on_progress(52 + int(max(0.0, min(1.0, fraction)) * 16), message)
 
+    requested_max_clips = max(1, min(MAX_CLIPS_TO_GENERATE, int(options.max_clips)))
     segments = analyze_transcript(
         transcript_data=transcript,
         video_title=info["title"],
@@ -559,8 +561,10 @@ def _analyze_candidates(
         candidate_frame_dir=workspace / "analysis" / "candidate_frames",
         audio_events=audio_events,
         visual_events=visual_events,
+        max_clips=requested_max_clips,
+        agentic_video_enabled=options.agentic_video_enabled,
     )
-    segments = list(segments[: options.max_clips])
+    segments = list(segments[:requested_max_clips])
     if not segments:
         raise PipelineError(
             f"No publishable clips were found for {platform_profile.label}. The source may not contain "
