@@ -302,3 +302,52 @@ def test_completed_background_job_clears_checkpoint_even_when_json_is_invalid(mo
         )
 
     assert not checkpoint.exists()
+
+
+def test_background_poll_timeout_retries_same_interaction_id(monkeypatch, tmp_path):
+    setup_fast_retry(monkeypatch, create_retries=0, poll_retries=1)
+
+    class Interactions:
+        def __init__(self):
+            self.create_calls = 0
+            self.get_calls = 0
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return FakeInteraction(ident="poll-timeout-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            assert id == "poll-timeout-job"
+            self.get_calls += 1
+            if self.get_calls == 1:
+                raise TimeoutError("Request timed out. This is a client-side timeout.")
+            return FakeInteraction(status="completed")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    class Router:
+        def models_for_request(self, requested_model):
+            return [requested_model]
+        def is_failover_error(self, exc):
+            return ga.is_model_failover_error(exc)
+        def record_success(self, model, operation):
+            self.success = model
+
+    client = Client()
+    checkpoint = tmp_path / "rank.interaction.json"
+    result = ga._background_json(
+        client,
+        "gemini-primary",
+        [{"type": "text", "text": "rank"}],
+        ResultSchema,
+        operation="Gemini candidate ranking",
+        model_router=Router(),
+        checkpoint_path=checkpoint,
+    )
+
+    assert result.segments == []
+    assert client.interactions.create_calls == 1
+    assert client.interactions.get_calls == 2
+    assert not checkpoint.exists()
