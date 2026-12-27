@@ -28,7 +28,7 @@ from config import (
     GEMINI_FALLBACK_MODELS, GEMINI_EXTRA_FALLBACK_MODELS,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
-from .gemini_model_router import GeminiModelRouter, is_model_failover_error
+from .gemini_model_router import GeminiModelRouter
 from .platforms import get_platform_profile
 from .content_types import CONTENT_TYPES, weighted_virality
 from .story_integrity import repair_story_boundaries
