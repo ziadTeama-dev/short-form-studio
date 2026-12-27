@@ -34,7 +34,8 @@ OUTPUT_FPS = 30
 
 # AI
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-GEMINI_TIMEOUT = max(60, int(os.getenv("GEMINI_TIMEOUT", "600")))
+GEMINI_TIMEOUT = max(60, int(os.getenv("GEMINI_TIMEOUT", "120")))
+GEMINI_RANK_TIMEOUT = max(60, int(os.getenv("GEMINI_RANK_TIMEOUT", "600")))
 GEMINI_BACKGROUND_RANKING = os.getenv("GEMINI_BACKGROUND_RANKING", "true").lower() in {"1", "true", "yes", "on"}
 GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1")
 AI_CRITIC_RETRIES = int(os.getenv("AI_CRITIC_RETRIES", "2"))
