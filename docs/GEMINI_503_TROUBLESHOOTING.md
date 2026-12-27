@@ -33,10 +33,10 @@ skips that model and tries the next configured one.
   rate limiting or temporary high demand. Daily quota, billing, spending-limit,
   and ambiguous quota errors do not trigger model switching because choosing a
   different model may not fix a project/account-level limit.
-- Model-specific 400/404 errors such as "model not found": skip that model
-  immediately.
-- Authentication, permission, malformed-request, schema, and other
-  deterministic failures are surfaced rather than hidden.
+- Model-specific 400/404 errors such as "model not found", and explicit
+  403 model-tier restrictions: skip that model immediately.
+- Generic authentication/project-permission 403s, malformed requests, schema
+  errors, and other deterministic failures are surfaced rather than hidden.
 - Ambiguous synchronous connection timeouts retry the same model only; they
   do not automatically create an equivalent request on another model.
 
