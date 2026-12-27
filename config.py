@@ -50,6 +50,7 @@ ANALYSIS_CACHE_VERSION = "v36_agentic_video_multiclip"
 # after the user separately consents in the UI.
 GEMINI_AGENTIC_VIDEO_ENABLED_DEFAULT = os.getenv("GEMINI_AGENTIC_VIDEO_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
 GEMINI_AGENTIC_API_VERSION = os.getenv("GEMINI_AGENTIC_API_VERSION", "v1beta")
+GEMINI_AGENTIC_MIN_VIDEO_SECONDS = max(0, int(os.getenv("GEMINI_AGENTIC_MIN_VIDEO_SECONDS", "300")))
 GEMINI_AGENTIC_TIMEOUT = max(60, int(os.getenv("GEMINI_AGENTIC_TIMEOUT", "900")))
 GEMINI_AGENTIC_UPLOAD_POLL_SECONDS = max(1.0, float(os.getenv("GEMINI_AGENTIC_UPLOAD_POLL_SECONDS", "5")))
 GEMINI_AGENTIC_UPLOAD_MAX_WAIT = max(60, int(os.getenv("GEMINI_AGENTIC_UPLOAD_MAX_WAIT", "900")))
