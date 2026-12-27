@@ -6,6 +6,7 @@
 - Routed candidate ranking, final critique, backup critique, and optional Agentic Video review through the same per-analysis model selection.
 - Added atomic local state containing only the last successful model ID and resumable checkpoints for accepted background interaction IDs. Polling failures preserve the original job instead of submitting duplicate requests.
 - Added regression coverage for overload failover, model-specific 429, daily quota protection, model-not-found skipping, timeout behavior, persisted model selection, background failover, and resume without duplicate job creation.
+- Added a bounded local YouTube source cache (14-day TTL, 8 GB cap) so retries after exhausted model failover can reuse an already-downloaded, media-validated MP4 rather than downloading it again.
 
 
 ## 2026-12-27 — Speaker Intelligence (optional local diarization + visual association)
