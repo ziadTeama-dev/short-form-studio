@@ -34,6 +34,21 @@ OUTPUT_FPS = 30
 
 # AI
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+
+def _model_ids_from_env(name: str, default: str = "") -> tuple[str, ...]:
+    """Read a comma-separated, duplicate-free list of Gemini model IDs."""
+    values = os.getenv(name, default)
+    return tuple(dict.fromkeys(item.strip() for item in values.split(",") if item.strip()))
+
+
+# Current stable, broadly available fallback models. Premium-only models such
+# as gemini-4-neon / gemini-4-carbon are opt-in through the extra list below.
+GEMINI_FALLBACK_MODELS = _model_ids_from_env(
+    "GEMINI_FALLBACK_MODELS",
+    "gemini-helium,gemini-3.5-flash-lite",
+)
+GEMINI_EXTRA_FALLBACK_MODELS = _model_ids_from_env("GEMINI_EXTRA_FALLBACK_MODELS", "")
 GEMINI_TIMEOUT = max(60, int(os.getenv("GEMINI_TIMEOUT", "120")))
 GEMINI_RANK_TIMEOUT = max(60, int(os.getenv("GEMINI_RANK_TIMEOUT", "600")))
 GEMINI_BACKGROUND_RANKING = os.getenv("GEMINI_BACKGROUND_RANKING", "true").lower() in {"1", "true", "yes", "on"}
