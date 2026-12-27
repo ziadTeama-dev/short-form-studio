@@ -211,9 +211,11 @@ def test_candidate_ranking_uses_background_mode_and_persists_successful_result(t
     cache_path = tmp_path / "ranking.json"
     expected = _ranking_fixture()
 
-    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
-         patch("modules.gemini_analyzer._background_json", return_value=expected) as background, \\
-         patch("modules.gemini_analyzer._call_json") as synchronous:
+    with (
+        patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True),
+        patch("modules.gemini_analyzer._background_json", return_value=expected) as background,
+        patch("modules.gemini_analyzer._call_json") as synchronous,
+    ):
         first = _run_candidate_ranking(
             object(), "gemini-test", [{"type": "text", "text": "rank"}],
             cache_path=cache_path,
@@ -224,8 +226,10 @@ def test_candidate_ranking_uses_background_mode_and_persists_successful_result(t
     assert first == expected
     assert cache_path.is_file()
 
-    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
-         patch("modules.gemini_analyzer._background_json", side_effect=AssertionError("must use cache")):
+    with (
+        patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True),
+        patch("modules.gemini_analyzer._background_json", side_effect=AssertionError("must use cache")),
+    ):
         resumed = _run_candidate_ranking(
             object(), "gemini-test", [{"type": "text", "text": "rank"}],
             cache_path=cache_path,
@@ -238,9 +242,11 @@ def test_candidate_ranking_falls_back_to_long_timeout_sync_when_background_is_un
 
     expected = _ranking_fixture()
     cache_path = tmp_path / "ranking.json"
-    with patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True), \\
-         patch("modules.gemini_analyzer._background_json", side_effect=RuntimeError("background is not supported")), \\
-         patch("modules.gemini_analyzer._call_json", return_value=expected) as synchronous:
+    with (
+        patch("modules.gemini_analyzer.GEMINI_BACKGROUND_RANKING", True),
+        patch("modules.gemini_analyzer._background_json", side_effect=RuntimeError("background is not supported")),
+        patch("modules.gemini_analyzer._call_json", return_value=expected) as synchronous,
+    ):
         result = _run_candidate_ranking(
             object(), "gemini-test", [{"type": "text", "text": "rank"}],
             cache_path=cache_path,
