@@ -213,6 +213,48 @@ class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
         self.assertEqual(kwargs["reframing_strategy"], "auto")
         self.assertEqual(kwargs["reframing_hint"], "smooth_face")
 
+    def test_speaker_intelligence_runs_once_and_reaches_each_auto_clip_render(self):
+        turns = [
+            {"start": 1.0, "end": 4.0, "speaker_id": "SPEAKER_00"},
+            {"start": 5.0, "end": 8.0, "speaker_id": "SPEAKER_01"},
+        ]
+        metadata = {
+            "model": "pyannote/speaker-diarization-community-1",
+            "cache_hit": False, "device": "cpu", "speaker_count": 2, "turn_count": 2,
+        }
+        with patch("modules.speaker_intelligence.diarize_video", return_value=(turns, metadata)) as diarize:
+            result = self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(
+                    concurrency=1, speaker_intelligence_enabled=True,
+                    reframing_override="auto",
+                ),
+            )
+        diarize.assert_called_once()
+        self.assertEqual(result.speaker_intelligence["status"], "ready")
+        self.assertEqual(result.speaker_intelligence["speaker_count"], 2)
+        self.assertEqual(len(self.process_clip_mock.call_args_list), 2)
+        for call in self.process_clip_mock.call_args_list:
+            self.assertEqual(call.kwargs["speaker_turns"], turns)
+
+    def test_speaker_intelligence_diarization_failure_falls_back_without_failing_job(self):
+        with patch(
+            "modules.speaker_intelligence.diarize_video",
+            side_effect=RuntimeError("missing gated model access"),
+        ):
+            result = self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(
+                    concurrency=1, speaker_intelligence_enabled=True,
+                    reframing_override="auto",
+                ),
+            )
+        self.assertEqual(len(result.clips), 2)
+        self.assertEqual(result.speaker_intelligence["status"], "fallback")
+        self.assertIn("missing gated model access", result.speaker_intelligence["reason"])
+        for call in self.process_clip_mock.call_args_list:
+            self.assertEqual(call.kwargs["speaker_turns"], [])
+
     def test_youtube_processing_continues_when_no_transcript_is_available(self):
         self.mocks["get_transcript"].return_value = []
         self.mocks["get_local_transcript"].side_effect = RuntimeError("no speech detected")
