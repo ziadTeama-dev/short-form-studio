@@ -194,6 +194,10 @@ class GeminiModelRouter:
                 f"switching to fallback {next_model} without restarting the analysis…"
             )
 
+    def reset_failed_models(self) -> None:
+        """Allow another optional pipeline stage to retry after a fail-soft stage."""
+        self.failed_models.clear()
+
     def record_success(self, model: str, *, operation: str) -> None:
         previous = self.active_model
         self.active_model = model
