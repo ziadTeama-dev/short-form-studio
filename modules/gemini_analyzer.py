@@ -802,6 +802,11 @@ SUPPLIED CANDIDATE WINDOWS:
         _progress(progress_callback, "Agentic Video inspection complete; merging evidence with local candidates…", 0.36)
         return review
     except Exception as exc:
+        # Agentic review is optional. If its model attempts exhausted the current
+        # router's circuit breakers, release them so standard ranking can still
+        # try the configured models independently.
+        if model_router is not None:
+            model_router.reset_failed_models()
         # This feature is explicitly optional. API/model/account failures must never
         # block the existing transcript + candidate-frame pipeline.
         log_event(
