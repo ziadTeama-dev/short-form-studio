@@ -35,6 +35,8 @@ class TestArgParsing(unittest.TestCase):
         self.assertFalse(args.no_normalize_loudness)
         self.assertEqual(args.content_goal, "balanced/automatic")
         self.assertEqual(args.preferred_language, "auto")
+        self.assertFalse(args.speaker_intelligence)
+        self.assertFalse(cli._options_from_args(args).speaker_intelligence_enabled)
 
     def test_agentic_video_is_an_explicit_cli_opt_in(self):
         parser = cli.build_arg_parser()
