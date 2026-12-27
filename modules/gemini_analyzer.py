@@ -36,15 +36,27 @@ from .observability import log_event
 from .video_processor import sample_candidate_frames
 
 
-def _gemini_http_options(api_version: str, timeout_ms: int) -> Any:
-    """Build explicit SDK retries for transient 408/429/5xx and network timeouts."""
+def _gemini_http_options(
+    api_version: str,
+    timeout_ms: int,
+    *,
+    retry_attempts: int | None = None,
+) -> Any:
+    """Build SDK networking options with explicit bounded transient retries.
+
+    Background interaction creation is non-idempotent: use one SDK attempt and
+    let the background-job layer retry only confirmed HTTP failures. Synchronous
+    generation can use SDK retries because its separate router also handles a
+    final timeout by switching models after same-model attempts are exhausted.
+    """
     from google.genai import types
 
+    attempts = GEMINI_HTTP_RETRY_ATTEMPTS if retry_attempts is None else max(1, int(retry_attempts))
     return types.HttpOptions(
         api_version=api_version,
         timeout=int(timeout_ms),
         retry_options=types.HttpRetryOptions(
-            attempts=GEMINI_HTTP_RETRY_ATTEMPTS,
+            attempts=attempts,
             initial_delay=1.0,
             max_delay=30.0,
             exp_base=2.0,
@@ -802,6 +814,7 @@ SUPPLIED CANDIDATE WINDOWS:
                 retries=AI_RANK_RETRIES,
                 progress_callback=progress_callback,
                 requested_model=model_name,
+                allow_timeout_failover=True,
             )
             model_name = model_router.active_model
         else:
@@ -1025,6 +1038,18 @@ def _gemini_retry_delay(exc: Exception, attempt: int) -> float:
     return min(30.0, max(0.25, AI_RETRY_BASE_SECONDS * (2 ** attempt)))
 
 
+def _is_ambiguous_gemini_transport_error(exc: Exception) -> bool:
+    message = str(exc).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "timed out", "timeout", "deadline exceeded",
+            "connection reset", "connection aborted", "connection error",
+            "temporarily unavailable",
+        )
+    )
+
+
 class _GeminiBackgroundJobPending(RuntimeError):
     """An accepted background interaction is still active or cannot be polled.
 
@@ -1176,7 +1201,10 @@ def _background_json_for_model(
             except Exception as exc:
                 status_code = _gemini_http_status(exc)
                 failover_error = is_model_failover_error(exc)
-                retryable = failover_error and status_code not in {400, 404}
+                retryable = (
+                    (failover_error and status_code not in {400, 403, 404})
+                    or _is_ambiguous_gemini_transport_error(exc)
+                )
                 if not retryable:
                     raise RuntimeError(
                         f"{operation} could not check existing Gemini background job "
@@ -2156,6 +2184,13 @@ def analyze_transcript(
         http_options=_gemini_http_options(
             GEMINI_API_VERSION,
             max(GEMINI_TIMEOUT, GEMINI_RANK_TIMEOUT) * 1000,
+            # Avoid SDK-level retries of background POSTs; they can create
+            # another interaction if the server accepted the first request
+            # but the client timed out before receiving its ID.
+            retry_attempts=(
+                1 if GEMINI_BACKGROUND_RANKING or GEMINI_BACKGROUND_CRITIQUE
+                else GEMINI_HTTP_RETRY_ATTEMPTS
+            ),
         ),
     )
     transcript_text = "\n".join(
