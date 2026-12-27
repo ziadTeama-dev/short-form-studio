@@ -44,6 +44,23 @@ def test_diarization_linked_speaker_wins_after_hysteresis_not_in_one_sample():
     assert confirmed.switched
 
 
+def test_speaker_switch_inside_one_group_also_requires_hysteresis():
+    listener = _face(1, 0.10)
+    speaker = _face(2, 0.28)
+    selector = HysteresisSelector(switch_margin=0.12, switch_frames=2)
+
+    initial = selector.select([listener, speaker])
+    assert initial.primary.track_id == 1
+    assert len(initial.group) == 2
+
+    speaking = _face(2, 0.28, speaker_score=0.95)
+    pending = selector.select([listener, speaking])
+    assert pending.primary.track_id == 1
+
+    confirmed = selector.select([listener, speaking])
+    assert confirmed.primary.track_id == 2
+
+
 def test_normalize_speaker_turns_drops_invalid_rows_and_clamps_duration():
     turns = normalize_speaker_turns(
         [
