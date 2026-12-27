@@ -733,7 +733,9 @@ def _agentic_video_review(
             http_options=_gemini_http_options(
                 GEMINI_AGENTIC_API_VERSION,
                 GEMINI_AGENTIC_TIMEOUT * 1000,
-                retry_attempts=GEMINI_HTTP_RETRY_ATTEMPTS,
+                # Agentic upload/create requests can be accepted before a client
+                # timeout; leave retry/fallback decisions to the fail-soft router.
+                retry_attempts=1,
             ),
         )
         _progress(progress_callback, "Uploading source video for Agentic Video Understanding…", 0.22)
