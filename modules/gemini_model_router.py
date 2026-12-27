@@ -284,7 +284,7 @@ class GeminiModelRouter:
                     code = _status_code(exc)
                     failover_error = is_model_failover_error(exc)
                     ambiguous_transient = _is_ambiguous_transient(exc)
-                    if failover_error and code not in {400, 404} and attempt < max(0, int(retries)):
+                    if failover_error and code not in {400, 403, 404} and attempt < max(0, int(retries)):
                         delay = _retry_delay(exc, attempt)
                         emit(
                             f"{operation}: {model} returned HTTP {code or 'model unavailable'}; "
