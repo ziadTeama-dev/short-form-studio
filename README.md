@@ -1,4 +1,13 @@
 
+## Automatic Gemini model failover
+
+- Gemini requests now use a per-analysis model router. The primary model remains `GEMINI_MODEL`; by default, confirmed overloads fall back in order to `gemini-helium` and `gemini-3.5-flash-lite`.
+- Configure the ordered fallback list using `GEMINI_FALLBACK_MODELS`. Paid-tier-only models such as Gemini 4 Neon/Carbon can be added explicitly using `GEMINI_EXTRA_FALLBACK_MODELS`.
+- HTTP 500/502/503/504 and clear model-specific rate limits trigger bounded retries and fallback. Daily quota, billing, spend-cap, authentication, and malformed-request failures are not concealed by switching models.
+- Ranking, final critique, backup critique, and optional Agentic Video review share the same active model choice within one analysis. The most recently successful model is saved as a local model ID only.
+- Successful analysis stages retain their existing local checkpoints. Background Interactions store their accepted interaction ID and model ID so polling can resume the same job; the app does not start a duplicate model job while an accepted interaction may still be running.
+- See `docs/GEMINI_503_TROUBLESHOOTING.md` for configuration, failure handling, and API-access limitations.
+
 ### AI request timeouts
 Gemini calls are bounded by `GEMINI_TIMEOUT` seconds (default 120s). Final critique retries are bounded: transient HTTP 429/5xx errors retry twice with exponential backoff by default; connection timeouts are not retried during background-job creation to avoid launching duplicate jobs. The SDK uses the stable Gemini API v1 by default.
 
