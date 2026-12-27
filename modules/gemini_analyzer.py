@@ -634,6 +634,11 @@ SUPPLIED CANDIDATE WINDOWS:
                     file_name=str(upload_name),
                     error=str(cleanup_exc)[:300],
                 )
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception as close_exc:
+                log_event("agentic_video_client_close_failed", error=str(close_exc)[:240])
 
 
 def _format_agentic_evidence(
