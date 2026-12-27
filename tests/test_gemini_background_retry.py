@@ -351,3 +351,45 @@ def test_background_poll_timeout_retries_same_interaction_id(monkeypatch, tmp_pa
     assert client.interactions.create_calls == 1
     assert client.interactions.get_calls == 2
     assert not checkpoint.exists()
+
+
+def test_background_create_timeout_does_not_duplicate_or_switch_models(monkeypatch, tmp_path):
+    from modules.gemini_model_router import GeminiModelRouter
+
+    setup_fast_retry(monkeypatch, create_retries=2)
+
+    class Interactions:
+        def __init__(self):
+            self.created_models = []
+
+        def create(self, **kwargs):
+            self.created_models.append(kwargs["model"])
+            raise TimeoutError(
+                "Request timed out. This is a client-side timeout. "
+                "The request may have been accepted by the server."
+            )
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    client = Client()
+    router = GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+
+    with pytest.raises(RuntimeError, match="could not start on gemini-primary"):
+        ga._background_json(
+            client,
+            "gemini-primary",
+            [{"type": "text", "text": "rank"}],
+            ResultSchema,
+            operation="Gemini candidate ranking",
+            model_router=router,
+            checkpoint_path=tmp_path / "ranking.interaction.json",
+        )
+
+    # A client-side timeout provides no interaction ID to checkpoint. Do not
+    # silently create an additional paid background job on another model.
+    assert client.interactions.created_models == ["gemini-primary"]
