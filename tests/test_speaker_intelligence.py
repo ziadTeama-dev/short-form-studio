@@ -5,6 +5,40 @@ from modules.speaker_intelligence import (
     normalize_speaker_turns,
 )
 
+from modules.framing.relationships import HysteresisSelector
+from modules.framing.targets import TrackedTarget
+
+
+def _face(track_id, x, speaker_score=0.0):
+    return TrackedTarget(
+        track_id=track_id,
+        category="face",
+        bbox=(x, 0.2, 0.14, 0.28),
+        confidence=0.95,
+        importance=0.58,
+        state="confirmed",
+        hits=5,
+        age=5,
+        speaker_score=speaker_score,
+    )
+
+
+def test_diarization_linked_speaker_wins_after_hysteresis_not_in_one_sample():
+    listener = _face(1, 0.08)
+    speaker = _face(2, 0.78, speaker_score=0.95)
+    selector = HysteresisSelector(switch_margin=0.12, switch_frames=2)
+
+    first = selector.select([listener])
+    assert first.primary.track_id == 1
+
+    pending = selector.select([listener, speaker])
+    assert pending.primary.track_id == 1
+    assert not pending.switched
+
+    confirmed = selector.select([listener, speaker])
+    assert confirmed.primary.track_id == 2
+    assert confirmed.switched
+
 
 def test_normalize_speaker_turns_drops_invalid_rows_and_clamps_duration():
     turns = normalize_speaker_turns(
