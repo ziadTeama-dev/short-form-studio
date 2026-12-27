@@ -24,7 +24,7 @@ from config import (
     GEMINI_BACKGROUND_START_RETRIES, GEMINI_BACKGROUND_POLL_RETRIES,
     GEMINI_AGENTIC_API_VERSION, GEMINI_AGENTIC_TIMEOUT, GEMINI_AGENTIC_MIN_VIDEO_SECONDS,
     GEMINI_AGENTIC_UPLOAD_POLL_SECONDS, GEMINI_AGENTIC_UPLOAD_MAX_WAIT,
-    GEMINI_AGENTIC_MAX_NEW_CANDIDATES,
+    GEMINI_AGENTIC_MAX_NEW_CANDIDATES, GEMINI_BACKGROUND_RANKING, GEMINI_RANK_TIMEOUT,
 )
 from .candidate_engine import Candidate, candidate_script_bucket, generate_candidates
 from .platforms import get_platform_profile
@@ -239,6 +239,138 @@ def _analysis_cache_path(cache_dir: Path, key: str) -> Path:
     fingerprint = _analysis_cache_fingerprint()
     safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
     return cache_dir / f"{ANALYSIS_CACHE_VERSION}_{fingerprint}_{safe_key}.json"
+
+
+def _stage_cache_path(cache_dir: Path, stage: str, key: str) -> Path:
+    """Build a versioned path for a successfully completed analysis stage."""
+    safe_stage = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stage))
+    fingerprint = _analysis_cache_fingerprint()
+    digest = hashlib.sha256(f"{ANALYSIS_CACHE_VERSION}:{stage}:{key}".encode("utf-8")).hexdigest()[:24]
+    return cache_dir / "stages" / f"{ANALYSIS_CACHE_VERSION}_{fingerprint}_{safe_stage}_{digest}.json"
+
+
+def _read_stage_cache(path: Path, schema: type[BaseModel], *, stage: str) -> Any | None:
+    """Load a validated checkpoint; malformed/old checkpoints are ignored safely."""
+    if not path.is_file():
+        return None
+    try:
+        result = schema.model_validate_json(path.read_text(encoding="utf-8"))
+        log_event("analysis_stage_cache_hit", stage=stage, cache_file=path.name)
+        return result
+    except Exception as exc:
+        log_event(
+            "analysis_stage_cache_invalid",
+            stage=stage,
+            cache_file=path.name,
+            error=str(exc)[:240],
+        )
+        return None
+
+
+def _write_stage_cache(path: Path, value: BaseModel, *, stage: str) -> None:
+    """Persist a completed AI stage atomically so later stages can be resumed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.stem}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(
+            value.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+        log_event("analysis_stage_cache_saved", stage=stage, cache_file=path.name)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _candidate_fingerprint(candidates: list[Candidate]) -> str:
+    payload = [
+        {
+            "id": int(candidate.candidate_id),
+            "start": round(float(candidate.start_time), 3),
+            "end": round(float(candidate.end_time), 3),
+            "text": str(candidate.text or ""),
+            "source_type": str(candidate.source_type or ""),
+            "features": list(candidate.signal_features),
+            "evidence": list(candidate.event_evidence),
+        }
+        for candidate in candidates
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _frame_evidence_fingerprint(evidence: list[dict[str, Any]]) -> str:
+    rows: list[dict[str, Any]] = []
+    for item in evidence:
+        try:
+            path = Path(item["path"])
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
+            rows.append({
+                "candidate_id": int(item["candidate_id"]),
+                "timestamp": round(float(item["timestamp"]), 3),
+                "frame_sha256": digest,
+            })
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+    return hashlib.sha256(
+        json.dumps(rows, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _background_mode_unsupported(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(token in message for token in (
+        "background", "not supported", "unsupported", "invalid_argument",
+        "bad request", "400", "method not allowed",
+    ))
+
+
+def _run_candidate_ranking(
+    client: Any,
+    model_name: str,
+    input_parts: list[dict[str, Any]],
+    *,
+    cache_path: Path | None = None,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> CandidateRanking:
+    """Rank candidates in background mode and reuse a successful ranking on retry."""
+    if cache_path is not None:
+        cached = _read_stage_cache(cache_path, CandidateRanking, stage="candidate_ranking")
+        if cached is not None:
+            _progress(progress_callback, "Restored Gemini candidate ranking from the local stage cache…", 0.48)
+            return cached
+
+    if GEMINI_BACKGROUND_RANKING:
+        try:
+            ranking = _background_json(
+                client, model_name, input_parts, CandidateRanking,
+                operation="Gemini candidate ranking",
+                progress_callback=progress_callback,
+            )
+        except Exception as exc:
+            if not _background_mode_unsupported(exc):
+                raise
+            _progress(
+                progress_callback,
+                "Gemini background ranking is unavailable for this model/account; using the longer-timeout synchronous path…",
+                0.34,
+            )
+            ranking = _call_json(
+                client, model_name, input_parts, CandidateRanking,
+                retries=AI_RANK_RETRIES,
+                operation="Gemini candidate ranking",
+            )
+    else:
+        ranking = _call_json(
+            client, model_name, input_parts, CandidateRanking,
+            retries=AI_RANK_RETRIES,
+            operation="Gemini candidate ranking",
+        )
+
+    if cache_path is not None:
+        _write_stage_cache(cache_path, ranking, stage="candidate_ranking")
+    return ranking
 
 
 def _write_analysis_cache(path: Path, segments: list[ViralSegment]) -> None:
@@ -1752,14 +1884,36 @@ def analyze_transcript(
 
     agentic_review = None
     if agentic_video_enabled:
-        agentic_review = _agentic_video_review(
-            api_key=api_key,
-            model_name=model_name,
-            video_path=video_path or "",
-            candidates=candidates,
-            video_duration=video_duration,
-            progress_callback=progress_callback,
-        )
+        agentic_cache_path = None
+        if cache_root is not None and cache_key:
+            agentic_cache_path = _stage_cache_path(
+                cache_root,
+                "agentic_video_review",
+                f"{cache_key}:{_candidate_fingerprint(candidates)}",
+            )
+        if agentic_cache_path is not None:
+            agentic_review = _read_stage_cache(
+                agentic_cache_path, AgenticVideoReview, stage="agentic_video_review",
+            )
+        if agentic_review is None:
+            agentic_review = _agentic_video_review(
+                api_key=api_key,
+                model_name=model_name,
+                video_path=video_path or "",
+                candidates=candidates,
+                video_duration=video_duration,
+                progress_callback=progress_callback,
+            )
+            if agentic_review is not None and agentic_cache_path is not None:
+                _write_stage_cache(
+                    agentic_cache_path, agentic_review, stage="agentic_video_review",
+                )
+        else:
+            _progress(
+                progress_callback,
+                "Restored the completed Agentic Video review from the local stage cache…",
+                0.36,
+            )
         extra_candidates = _agentic_candidates(agentic_review, candidates, transcript_data, video_duration)
         if extra_candidates:
             candidates.extend(extra_candidates)
@@ -1783,7 +1937,7 @@ def analyze_transcript(
     from google import genai
     client = genai.Client(
         api_key=api_key,
-        http_options={"api_version": GEMINI_API_VERSION, "timeout": GEMINI_TIMEOUT * 1000},
+        http_options={"api_version": GEMINI_API_VERSION, "timeout": max(GEMINI_TIMEOUT, GEMINI_RANK_TIMEOUT) * 1000},
     )
     transcript_text = "\n".join(
         f"[{float(e.get('start', 0.0)):.2f}] {str(e.get('text', '')).strip()}"
@@ -1870,11 +2024,21 @@ Do not make candidate-specific face, speaker, action, or composition claims unle
         )
     else:
         ranking_parts = _ranking_input_parts(rank_prompt, frame_paths)
-        _progress(progress_callback, "Sending focused candidate set to Gemini for ranking…", 0.32)
-        ranking = _call_json(
-            client, model_name, ranking_parts, CandidateRanking,
-            retries=AI_RANK_RETRIES,
-            operation="Gemini candidate ranking",
+        _progress(progress_callback, "Sending focused candidate set to Gemini for background ranking…", 0.32)
+        rank_cache_path = None
+        if cache_root is not None and cache_key:
+            rank_prompt_fingerprint = hashlib.sha256(rank_prompt.encode("utf-8")).hexdigest()
+            rank_cache_path = _stage_cache_path(
+                cache_root,
+                "candidate_ranking",
+                f"{cache_key}:{_candidate_fingerprint(candidates)}:{rank_prompt_fingerprint}",
+            )
+        ranking = _run_candidate_ranking(
+            client,
+            model_name,
+            ranking_parts,
+            cache_path=rank_cache_path,
+            progress_callback=progress_callback,
         )
         # The first pass has no candidate-aligned visuals. Enforce a neutral visual
         # placeholder regardless of what the model returned so this dimension cannot
@@ -2031,37 +2195,48 @@ Use the timestamped transcript context and buffers as the source of truth. You m
     critic_parts: list[dict[str, Any]] = [{"type": "text", "text": critic_prompt}]
     critic_parts.extend(_candidate_frame_parts(candidate_frame_evidence))
     _progress(progress_callback, f"Running final AI critique on {len(shortlisted)} shortlisted clips (timeout {GEMINI_TIMEOUT}s)…", 0.58)
-    if GEMINI_BACKGROUND_CRITIQUE:
-        try:
-            final = _background_json(
-                client, model_name, critic_parts, FinalAnalysis,
-                operation="Gemini final critique",
-                progress_callback=progress_callback,
-            )
-        except Exception as exc:
-            # Background execution is preferred for long-running critiques, but
-            # some model/account combinations can reject background mode. Fall
-            # back once to the bounded synchronous path instead of failing the
-            # whole clip pipeline.
-            message = str(exc).lower()
-            unsupported = any(token in message for token in (
-                "background", "not supported", "unsupported", "invalid_argument",
-                "bad request", "400", "method not allowed",
-            ))
-            if not unsupported:
-                raise
-            _progress(progress_callback, "Background execution unavailable; using bounded synchronous critique…", 0.62)
+    critic_cache_path = None
+    if cache_root is not None and cache_key:
+        critic_cache_path = _stage_cache_path(
+            cache_root,
+            "final_critic",
+            (
+                f"{cache_key}:"
+                f"{hashlib.sha256(critic_prompt.encode('utf-8')).hexdigest()}:"
+                f"{_frame_evidence_fingerprint(candidate_frame_evidence)}"
+            ),
+        )
+    final = (
+        _read_stage_cache(critic_cache_path, FinalAnalysis, stage="final_critic")
+        if critic_cache_path is not None else None
+    )
+    if final is None:
+        if GEMINI_BACKGROUND_CRITIQUE:
+            try:
+                final = _background_json(
+                    client, model_name, critic_parts, FinalAnalysis,
+                    operation="Gemini final critique",
+                    progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                if not _background_mode_unsupported(exc):
+                    raise
+                _progress(progress_callback, "Background execution unavailable; using bounded synchronous critique…", 0.62)
+                final = _call_json(
+                    client, model_name, critic_parts, FinalAnalysis,
+                    retries=AI_CRITIC_RETRIES,
+                    operation="Gemini final critique",
+                )
+        else:
             final = _call_json(
                 client, model_name, critic_parts, FinalAnalysis,
                 retries=AI_CRITIC_RETRIES,
                 operation="Gemini final critique",
             )
+        if critic_cache_path is not None:
+            _write_stage_cache(critic_cache_path, final, stage="final_critic")
     else:
-        final = _call_json(
-            client, model_name, critic_parts, FinalAnalysis,
-            retries=AI_CRITIC_RETRIES,
-            operation="Gemini final critique",
-        )
+        _progress(progress_callback, "Restored the completed Gemini final critique from the local stage cache…", 0.76)
     # Source rejection is a legitimate result. Do not synthesize or backfill
     # clips merely to reach a quota when the editor rejects the full source.
     if final.source_decision in {"REJECT", "INSUFFICIENT_EVIDENCE"}:
