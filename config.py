@@ -50,7 +50,10 @@ GEMINI_FALLBACK_MODELS = _model_ids_from_env(
 )
 GEMINI_EXTRA_FALLBACK_MODELS = _model_ids_from_env("GEMINI_EXTRA_FALLBACK_MODELS", "")
 GEMINI_TIMEOUT = max(60, int(os.getenv("GEMINI_TIMEOUT", "120")))
-GEMINI_RANK_TIMEOUT = max(60, int(os.getenv("GEMINI_RANK_TIMEOUT", "600")))
+# Candidate ranking may carry a large transcript and frame evidence. Keep the
+# client-side request deadline long enough for slower model/account conditions.
+GEMINI_RANK_TIMEOUT = max(60, int(os.getenv("GEMINI_RANK_TIMEOUT", "900")))
+GEMINI_HTTP_RETRY_ATTEMPTS = max(1, int(os.getenv("GEMINI_HTTP_RETRY_ATTEMPTS", "5")))
 GEMINI_BACKGROUND_RANKING = os.getenv("GEMINI_BACKGROUND_RANKING", "true").lower() in {"1", "true", "yes", "on"}
 GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1")
 AI_CRITIC_RETRIES = int(os.getenv("AI_CRITIC_RETRIES", "2"))
