@@ -255,6 +255,20 @@ class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
         for call in self.process_clip_mock.call_args_list:
             self.assertEqual(call.kwargs["speaker_turns"], [])
 
+    def test_speaker_intelligence_is_skipped_for_manual_framing_modes(self):
+        with patch("modules.speaker_intelligence.diarize_video") as diarize:
+            result = self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123", "fake-key",
+                self.pipeline.PipelineOptions(
+                    concurrency=1, speaker_intelligence_enabled=True,
+                    reframing_override="center",
+                ),
+            )
+        diarize.assert_not_called()
+        self.assertEqual(result.speaker_intelligence["status"], "skipped")
+        for call in self.process_clip_mock.call_args_list:
+            self.assertEqual(call.kwargs["speaker_turns"], [])
+
     def test_youtube_processing_continues_when_no_transcript_is_available(self):
         self.mocks["get_transcript"].return_value = []
         self.mocks["get_local_transcript"].side_effect = RuntimeError("no speech detected")
