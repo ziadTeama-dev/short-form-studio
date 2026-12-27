@@ -182,3 +182,29 @@ def test_fail_soft_optional_stage_can_reset_failed_model_circuit_breakers(monkey
     router.reset_failed_models()
 
     assert router.models_for_request() == ["gemini-primary", "gemini-fallback"]
+
+
+def test_daily_quota_error_with_api_metric_name_does_not_fail_over():
+    exc = HttpError(
+        429,
+        "Quota exceeded for quota metric 'GenerateContentRequestsPerDayPerProjectPerModel'",
+    )
+    assert not gmr.is_model_failover_error(exc)
+
+
+def test_explicit_paid_tier_model_restriction_can_skip_that_model(monkeypatch):
+    fast_router(monkeypatch)
+    router = gmr.GeminiModelRouter(
+        primary_model="gemini-premium",
+        fallback_models=["gemini-free-fallback"],
+    )
+    calls = []
+
+    def request(model):
+        calls.append(model)
+        if model == "gemini-premium":
+            raise HttpError(403, "Model is not available in your tier; requires a paid tier")
+        return model
+
+    assert router.execute(operation="ranking", request=request, retries=2) == "gemini-free-fallback"
+    assert calls == ["gemini-premium", "gemini-free-fallback"]
