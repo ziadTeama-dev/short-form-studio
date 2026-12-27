@@ -34,7 +34,9 @@ OUTPUT_FPS = 30
 
 # AI
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "120"))
+GEMINI_TIMEOUT = max(60, int(os.getenv("GEMINI_TIMEOUT", "120")))
+GEMINI_RANK_TIMEOUT = max(60, int(os.getenv("GEMINI_RANK_TIMEOUT", "600")))
+GEMINI_BACKGROUND_RANKING = os.getenv("GEMINI_BACKGROUND_RANKING", "true").lower() in {"1", "true", "yes", "on"}
 GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1")
 AI_CRITIC_RETRIES = int(os.getenv("AI_CRITIC_RETRIES", "2"))
 # Long final critiques run as Gemini background interactions and are polled.
@@ -45,7 +47,7 @@ GEMINI_BACKGROUND_POLL_RETRIES = max(0, int(os.getenv("GEMINI_BACKGROUND_POLL_RE
 GEMINI_BACKGROUND_CRITIQUE = os.getenv("GEMINI_BACKGROUND_CRITIQUE", "true").lower() in {"1", "true", "yes", "on"}
 GEMINI_BACKGROUND_POLL_SECONDS = float(os.getenv("GEMINI_BACKGROUND_POLL_SECONDS", "4"))
 GEMINI_BACKGROUND_MAX_WAIT = int(os.getenv("GEMINI_BACKGROUND_MAX_WAIT", "900"))
-ANALYSIS_CACHE_VERSION = "v36_agentic_video_multiclip"
+ANALYSIS_CACHE_VERSION = "v37_agentic_video_multiclip_resume"
 # Agentic video is opt-in: the full source file is uploaded to Gemini only
 # after the user separately consents in the UI.
 GEMINI_AGENTIC_VIDEO_ENABLED_DEFAULT = os.getenv("GEMINI_AGENTIC_VIDEO_ENABLED", "false").lower() in {"1", "true", "yes", "on"}

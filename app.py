@@ -420,6 +420,33 @@ else:
     if uploaded_file is not None and uploaded_file.size > MAX_UPLOAD_SIZE_MB * 1024 * 1024:
         st.error(f"This upload is {uploaded_file.size / (1024 * 1024):.1f} MB. The configured limit is {MAX_UPLOAD_SIZE_MB} MB.")
 
+retry_upload_path: Path | None = None
+stored_upload_value = st.session_state.get("retry_upload_path")
+if source_mode == "Upload video" and stored_upload_value:
+    try:
+        candidate_path = Path(str(stored_upload_value)).expanduser().resolve()
+        incoming_root = (TEMP_DIR / "incoming").resolve()
+        if candidate_path.is_relative_to(incoming_root) and candidate_path.is_file() and candidate_path.stat().st_size > 0:
+            retry_upload_path = candidate_path
+        else:
+            st.session_state.pop("retry_upload_path", None)
+            st.session_state.pop("retry_upload_name", None)
+    except (OSError, ValueError):
+        st.session_state.pop("retry_upload_path", None)
+        st.session_state.pop("retry_upload_name", None)
+
+if source_mode == "Upload video" and uploaded_file is None and retry_upload_path is not None:
+    retained_name = st.session_state.get("retry_upload_name", retry_upload_path.name)
+    st.info(
+        f"تم الاحتفاظ بنسخة محلية من آخر فيديو ({retained_name}). "
+        "تقدر تعيد المحاولة من غير ما ترفع الملف مرة تانية."
+    )
+    if st.button("Discard retained upload", key="discard_retry_upload"):
+        retry_upload_path.unlink(missing_ok=True)
+        st.session_state.pop("retry_upload_path", None)
+        st.session_state.pop("retry_upload_name", None)
+        st.rerun()
+
 with st.expander("Privacy: what is sent to Gemini?", expanded=True):
     st.markdown(
         "When you analyze a video, this app sends transcript text and a limited set of sampled image frames "
@@ -446,12 +473,15 @@ with st.expander("Privacy: what is sent to Gemini?", expanded=True):
             key="gemini_full_video_consent",
         )
 
+upload_source_ready = bool(
+    (uploaded_file is not None and uploaded_file.size <= MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    or (uploaded_file is None and retry_upload_path is not None)
+)
 source_ready = bool(
     api_key and ai_consent
     and (not agentic_video_enabled or agentic_video_consent)
     and ((source_mode == "YouTube" and url) or (
-        source_mode == "Upload video" and uploaded_file
-        and uploaded_file.size <= MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        source_mode == "Upload video" and upload_source_ready
     ))
 )
 run = st.button("🔎 Analyze candidates", type="primary", disabled=not source_ready, use_container_width=True)
@@ -506,6 +536,7 @@ if run:
         status.info(message)
 
     staged_upload: Path | None = None
+    upload_analysis_succeeded = False
     try:
         if source_mode == "YouTube":
             status.info("Preparing YouTube video, transcript, and candidate moments…")
@@ -513,11 +544,22 @@ if run:
         else:
             incoming_dir = TEMP_DIR / "incoming"
             incoming_dir.mkdir(parents=True, exist_ok=True)
-            suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
-            staged_upload = incoming_dir / f"upload_{uuid.uuid4().hex}{suffix}"
-            staged_upload.write_bytes(uploaded_file.getbuffer())
+            if uploaded_file is not None:
+                suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
+                upload_buffer = uploaded_file.getbuffer()
+                upload_digest = hashlib.sha1(upload_buffer).hexdigest()
+                staged_upload = incoming_dir / f"upload_{upload_digest}{suffix}"
+                if not staged_upload.is_file() or staged_upload.stat().st_size != len(upload_buffer):
+                    staged_upload.write_bytes(upload_buffer)
+                st.session_state.retry_upload_path = str(staged_upload)
+                st.session_state.retry_upload_name = uploaded_file.name
+            else:
+                staged_upload = retry_upload_path
+            if staged_upload is None or not staged_upload.is_file():
+                raise PipelineError("The retained upload is no longer available. Please select the video again.")
             status.info("Validating upload, transcribing, and analyzing candidate moments…")
             prepared = prepare_upload(staged_upload, api_key, options, on_progress=on_progress)
+            upload_analysis_succeeded = True
         try:
             prepared.project_id = PROJECT_STORE.save_prepared(prepared)
             PROJECT_STORE.set_status(prepared.project_id, "review_pending")
@@ -549,10 +591,17 @@ if run:
         if "No module named" in message or "not installed" in message.lower():
             message += "\n\nCheck setup with `python check_environment.py` and install `pip install -r requirements-dev.txt`."
         st.error(message)
+        if source_mode == "Upload video" and staged_upload is not None and staged_upload.is_file():
+            st.info(
+                "الفيديو محفوظ محليًا بعد الفشل. اضغط Analyze candidates مرة تانية؛ "
+                "الـ transcript ونتائج Agentic والرanking والمراحل المكتملة هتتسحب من الـ cache بدل إعادتها."
+            )
         log_event("job_failed", error=message, source_mode=source_mode)
     finally:
-        if staged_upload is not None:
+        if upload_analysis_succeeded and staged_upload is not None:
             staged_upload.unlink(missing_ok=True)
+            st.session_state.pop("retry_upload_path", None)
+            st.session_state.pop("retry_upload_name", None)
 
 # Review is deliberately a separate step: candidate moments can be previewed,
 # omitted, and time-adjusted before any full-resolution renders are started.
