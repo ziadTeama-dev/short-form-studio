@@ -25,7 +25,7 @@ def _status_code(exc: Exception) -> int | None:
                 continue
             if code in {400, 401, 403, 404, 408, 409, 429, 500, 502, 503, 504}:
                 return code
-    match = re.search(r"\\b(400|401|403|404|408|409|429|500|502|503|504)\\b", str(exc))
+    match = re.search(r"\b(400|401|403|404|408|409|429|500|502|503|504)\b", str(exc))
     return int(match.group(1)) if match else None
 
 
@@ -265,7 +265,7 @@ class GeminiModelRouter:
                     code = _status_code(exc)
                     failover_error = is_model_failover_error(exc)
                     ambiguous_transient = _is_ambiguous_transient(exc)
-                    if failover_error and attempt < max(0, int(retries)):
+                    if failover_error and code not in {400, 404} and attempt < max(0, int(retries)):
                         delay = _retry_delay(exc, attempt)
                         emit(
                             f"{operation}: {model} returned HTTP {code or 'model unavailable'}; "
