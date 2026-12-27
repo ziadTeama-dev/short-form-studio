@@ -51,8 +51,11 @@ failure, the checkpoint is removed and a fallback model may be attempted.
 
 Successful ranking and final-critique stages are already cached independently.
 If all models are unavailable, completed stage caches and the active interaction
-checkpoint remain available so the analysis can resume without downloading and
-processing the source video again.
+checkpoint remain available. YouTube source MP4s are also cached locally under
+`temp/cache/youtube_sources/` so a later retry can reuse the same validated file
+instead of downloading it again. This cache keeps entries for up to 14 days and
+is capped at 8 GB; old/invalid entries are removed automatically. This source
+cache applies to YouTube URLs, not user-uploaded files.
 
 ## Configuration
 
