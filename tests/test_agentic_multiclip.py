@@ -9,6 +9,7 @@ from modules.gemini_analyzer import (
     _agentic_video_review,
     _build_analysis_cache_key,
     _candidate_overlaps_segments,
+    _select_backup_candidates,
     _run_candidate_ranking,
     _select_diverse_segments,
     _verified_agentic_observations,
@@ -116,6 +117,26 @@ def test_backup_candidate_overlap_guard_only_rejects_existing_story_regions():
     selected = [_segment(1, 5, 25)]
     assert _candidate_overlaps_segments(candidates[0], selected)
     assert not _candidate_overlaps_segments(candidates[1], selected)
+
+
+def test_backup_recovery_does_not_let_rejected_candidate_block_overlapping_alternative():
+    candidates = [
+        _candidate(1, 10, 35),
+        _candidate(2, 15, 40),
+        _candidate(3, 60, 85),
+        _candidate(4, 62, 83),
+    ]
+    # Candidate 1 was already tried and rejected by story validation. Candidate
+    # 2 overlaps that rejected window but should remain eligible. Candidate 4
+    # overlaps candidate 3, which did survive validation, so it must be blocked.
+    retained = [_segment(3, 60, 85)]
+    backups = _select_backup_candidates(
+        candidates,
+        attempted_candidate_ids={1, 3},
+        retained_segments=retained,
+    )
+
+    assert [candidate.candidate_id for candidate in backups] == [2]
 
 
 def test_multi_clip_diversity_selection_preserves_distinct_candidates():
