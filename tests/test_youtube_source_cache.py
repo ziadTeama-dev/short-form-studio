@@ -32,6 +32,24 @@ def test_persisted_youtube_source_is_reused_without_redownload(tmp_path, monkeyp
     assert reused == cached
 
 
+def test_cached_source_is_copied_into_private_workspace(tmp_path, monkeypatch):
+    cached = tmp_path / "cache" / "youtube_sources" / "abcdefghijk.mp4"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"shared-cache-source")
+
+    workspace = tmp_path / "jobs" / "job-123"
+    private_copy = pipeline._copy_cached_youtube_source(cached, workspace, "abcdefghijk")
+
+    assert private_copy != cached
+    assert private_copy.is_relative_to(workspace.resolve())
+    assert private_copy.read_bytes() == cached.read_bytes()
+
+    # A concurrent cache prune may remove the shared entry, but this job's
+    # private source must remain intact until its workspace is cleaned.
+    cached.unlink()
+    assert private_copy.read_bytes() == b"shared-cache-source"
+
+
 def test_youtube_source_cache_rejects_wrong_duration(tmp_path, monkeypatch):
     cache_root = tmp_path / "cache"
     cached = cache_root / "youtube_sources" / "abcdefghijk.mp4"
