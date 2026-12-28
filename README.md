@@ -1,4 +1,15 @@
 
+## Automatic Gemini model failover
+
+- Gemini requests now use a per-analysis model router. The primary model remains `GEMINI_MODEL`; by default, confirmed overloads fall back in order to `gemini-helium` and `gemini-3.5-flash-lite`.
+- Configure the ordered fallback list using `GEMINI_FALLBACK_MODELS`. Paid-tier-only models such as Gemini 4 Neon/Carbon can be added explicitly using `GEMINI_EXTRA_FALLBACK_MODELS`.
+- HTTP 500/502/503/504 and clear model-specific rate limits trigger bounded retries and fallback. Daily quota, billing, spend-cap, authentication, and malformed-request failures are not concealed by switching models. HTTP 408 is treated as transient. Synchronous client-side timeouts retry the same model first, then may switch to a fallback; a timed-out sync generation might still finish server-side. Explicit model-tier restrictions skip only that model; generic API-key or project-permission errors remain visible.
+- Ranking, final critique, backup critique, and optional Agentic Video review share the same active model choice within one analysis. The most recently successful model is saved as a local model ID only.
+- Successful analysis stages retain their existing local checkpoints. Background Interactions store their accepted interaction ID and model ID so polling can resume the same job; the app does not start a duplicate model job while an accepted interaction may still be running.
+- See `docs/GEMINI_503_TROUBLESHOOTING.md` for configuration, failure handling, and API-access limitations.
+- Ranking uses a 900-second client timeout by default (`GEMINI_RANK_TIMEOUT`) and bounded SDK retries for synchronous requests (`GEMINI_HTTP_RETRY_ATTEMPTS`). Background job-creation requests are not transparently retried on ambiguous network timeouts, preventing duplicate job submissions.
+- Successfully downloaded YouTube MP4s are reused from a local cache for up to 14 days (8 GB maximum), so a later retry after all Gemini models are temporarily unavailable does not need to download the same source again. User-uploaded media stays outside this YouTube URL cache.
+
 ### AI request timeouts
 Gemini calls are bounded by `GEMINI_TIMEOUT` seconds (default 120s). Final critique retries are bounded: transient HTTP 429/5xx errors retry twice with exponential backoff by default; connection timeouts are not retried during background-job creation to avoid launching duplicate jobs. The SDK uses the stable Gemini API v1 by default.
 

@@ -152,3 +152,244 @@ def test_background_poll_retries_503_without_recreating_job(monkeypatch):
     assert result.segments == []
     assert client.interactions.create_calls == 1
     assert client.interactions.get_calls == 2
+
+
+def test_background_create_overload_fails_over_to_next_model(monkeypatch, tmp_path):
+    from modules.gemini_model_router import GeminiModelRouter
+
+    setup_fast_retry(monkeypatch, create_retries=1)
+
+    class Interactions:
+        def __init__(self):
+            self.created_models = []
+            self.get_calls = 0
+
+        def create(self, **kwargs):
+            model = kwargs["model"]
+            self.created_models.append(model)
+            if model == "gemini-primary":
+                raise OverloadError()
+            return FakeInteraction(ident="fallback-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            self.get_calls += 1
+            assert id == "fallback-job"
+            return FakeInteraction(status="completed")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    client = Client()
+    router = GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+    checkpoint = tmp_path / "rank.interaction.json"
+
+    result = ga._background_json(
+        client,
+        "gemini-primary",
+        [{"type": "text", "text": "rank"}],
+        ResultSchema,
+        operation="Gemini candidate ranking",
+        model_router=router,
+        checkpoint_path=checkpoint,
+    )
+
+    assert result.segments == []
+    assert client.interactions.created_models == [
+        "gemini-primary", "gemini-primary", "gemini-fallback",
+    ]
+    assert client.interactions.get_calls == 1
+    assert not checkpoint.exists()
+    assert router.active_model == "gemini-fallback"
+
+
+def test_background_poll_failure_preserves_job_and_resume_does_not_recreate(monkeypatch, tmp_path):
+    from modules.gemini_model_router import GeminiModelRouter
+
+    setup_fast_retry(monkeypatch, create_retries=0, poll_retries=0)
+
+    class Interactions:
+        def __init__(self):
+            self.create_calls = 0
+            self.get_calls = 0
+            self.recover_polling = False
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            assert kwargs["model"] == "gemini-primary"
+            return FakeInteraction(ident="same-job-id", status="in_progress", output_text=None)
+
+        def get(self, id):
+            self.get_calls += 1
+            assert id == "same-job-id"
+            if not self.recover_polling:
+                raise OverloadError()
+            return FakeInteraction(status="completed")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    client = Client()
+    router = GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+    checkpoint = tmp_path / "critic.interaction.json"
+    request = (
+        client,
+        "gemini-primary",
+        [{"type": "text", "text": "critique"}],
+        ResultSchema,
+    )
+
+    with pytest.raises(ga._GeminiBackgroundJobPending, match="same job"):
+        ga._background_json(
+            *request,
+            operation="Gemini final critique",
+            model_router=router,
+            checkpoint_path=checkpoint,
+        )
+
+    saved = __import__("json").loads(checkpoint.read_text(encoding="utf-8"))
+    assert saved["interaction_id"] == "same-job-id"
+    assert saved["model_name"] == "gemini-primary"
+    assert client.interactions.create_calls == 1
+
+    client.interactions.recover_polling = True
+    result = ga._background_json(
+        *request,
+        operation="Gemini final critique",
+        model_router=router,
+        checkpoint_path=checkpoint,
+    )
+
+    assert result.segments == []
+    assert client.interactions.create_calls == 1
+    assert client.interactions.get_calls == 2
+    assert not checkpoint.exists()
+
+
+def test_completed_background_job_clears_checkpoint_even_when_json_is_invalid(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+
+    setup_fast_retry(monkeypatch, create_retries=0, poll_retries=0)
+
+    class Interactions:
+        def create(self, **kwargs):
+            return FakeInteraction(ident="completed-invalid-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            assert id == "completed-invalid-job"
+            return FakeInteraction(status="completed", output_text="not-json")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    checkpoint = tmp_path / "invalid-result.interaction.json"
+    with pytest.raises(ValidationError):
+        ga._background_json(
+            Client(),
+            "gemini-primary",
+            [{"type": "text", "text": "critique"}],
+            ResultSchema,
+            operation="Gemini final critique",
+            checkpoint_path=checkpoint,
+        )
+
+    assert not checkpoint.exists()
+
+
+def test_background_poll_timeout_retries_same_interaction_id(monkeypatch, tmp_path):
+    setup_fast_retry(monkeypatch, create_retries=0, poll_retries=1)
+
+    class Interactions:
+        def __init__(self):
+            self.create_calls = 0
+            self.get_calls = 0
+
+        def create(self, **kwargs):
+            self.create_calls += 1
+            return FakeInteraction(ident="poll-timeout-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            assert id == "poll-timeout-job"
+            self.get_calls += 1
+            if self.get_calls == 1:
+                raise TimeoutError("Request timed out. This is a client-side timeout.")
+            return FakeInteraction(status="completed")
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    class Router:
+        def models_for_request(self, requested_model):
+            return [requested_model]
+        def is_failover_error(self, exc):
+            return ga.is_model_failover_error(exc)
+        def record_success(self, model, operation):
+            self.success = model
+
+    client = Client()
+    checkpoint = tmp_path / "rank.interaction.json"
+    result = ga._background_json(
+        client,
+        "gemini-primary",
+        [{"type": "text", "text": "rank"}],
+        ResultSchema,
+        operation="Gemini candidate ranking",
+        model_router=Router(),
+        checkpoint_path=checkpoint,
+    )
+
+    assert result.segments == []
+    assert client.interactions.create_calls == 1
+    assert client.interactions.get_calls == 2
+    assert not checkpoint.exists()
+
+
+def test_background_create_timeout_does_not_duplicate_or_switch_models(monkeypatch, tmp_path):
+    from modules.gemini_model_router import GeminiModelRouter
+
+    setup_fast_retry(monkeypatch, create_retries=2)
+
+    class Interactions:
+        def __init__(self):
+            self.created_models = []
+
+        def create(self, **kwargs):
+            self.created_models.append(kwargs["model"])
+            raise TimeoutError(
+                "Request timed out. This is a client-side timeout. "
+                "The request may have been accepted by the server."
+            )
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    client = Client()
+    router = GeminiModelRouter(
+        primary_model="gemini-primary",
+        fallback_models=["gemini-fallback"],
+    )
+
+    with pytest.raises(RuntimeError, match="could not start on gemini-primary"):
+        ga._background_json(
+            client,
+            "gemini-primary",
+            [{"type": "text", "text": "rank"}],
+            ResultSchema,
+            operation="Gemini candidate ranking",
+            model_router=router,
+            checkpoint_path=tmp_path / "ranking.interaction.json",
+        )
+
+    # A client-side timeout provides no interaction ID to checkpoint. Do not
+    # silently create an additional paid background job on another model.
+    assert client.interactions.created_models == ["gemini-primary"]
