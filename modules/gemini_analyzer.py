@@ -1005,6 +1005,24 @@ def _candidate_overlaps_segments(candidate: Candidate, segments: list[ViralSegme
     return False
 
 
+def _select_backup_candidates(
+    candidates: list[Candidate],
+    attempted_candidate_ids: set[int],
+    retained_segments: list[ViralSegment],
+) -> list[Candidate]:
+    """Keep unattempted candidates that do not overlap clips that actually survived validation.
+
+    A candidate rejected by the first critique is still an attempted ID, but its
+    time window must not block a different candidate from being considered.
+    """
+    attempted_ids = {int(candidate_id) for candidate_id in attempted_candidate_ids}
+    return [
+        candidate for candidate in candidates
+        if int(candidate.candidate_id) not in attempted_ids
+        and not _candidate_overlaps_segments(candidate, retained_segments)
+    ]
+
+
 def _progress(callback: Callable[[str, float], None] | None, message: str, fraction: float) -> None:
     if callback:
         callback(message, max(0.0, min(1.0, fraction)))
@@ -2541,11 +2559,11 @@ Use the timestamped transcript context and buffers as the source of truth. You m
             for segment in initial_segments
             if int(getattr(segment, "source_candidate_id", 0) or 0) > 0
         }
-        backup_candidates = [
-            candidate for candidate in shortlisted
-            if int(candidate.candidate_id) not in attempted_ids
-            and not _candidate_overlaps_segments(candidate, initial_segments)
-        ]
+        backup_candidates = _select_backup_candidates(
+            shortlisted,
+            attempted_candidate_ids=attempted_ids,
+            retained_segments=normalized,
+        )
         remaining_slots = requested_clip_count - len(normalized)
         if backup_candidates and remaining_slots > 0:
             _progress(
