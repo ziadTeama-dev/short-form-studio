@@ -111,6 +111,26 @@ class TestRunYoutubeHappyPath(PipelineOrchestrationTestBase):
         self.pipeline.run_youtube("https://youtube.com/watch?v=abc123", "fake-key", options)
         self.mocks["remove_workspace"].assert_called_once()
 
+    def test_cached_youtube_source_is_copied_into_job_workspace_before_analysis(self):
+        cached_source = Path("/tmp/youtube-cache/abc123.mp4")
+        private_source = Path("/tmp/fake_workspace/source/source_abc123.mp4")
+        with (
+            patch.object(self.pipeline, "_find_cached_youtube_source", return_value=cached_source),
+            patch.object(self.pipeline, "_copy_cached_youtube_source", return_value=private_source) as copy_source,
+        ):
+            self.pipeline.run_youtube(
+                "https://youtube.com/watch?v=abc123",
+                "fake-key",
+                self.pipeline.PipelineOptions(concurrency=1),
+            )
+
+        copy_source.assert_called_once_with(cached_source, Path("/tmp/fake_workspace"), "abc123")
+        self.mocks["download_video"].assert_not_called()
+        self.assertEqual(
+            self.mocks["analyze_transcript"].call_args.kwargs["video_path"],
+            private_source,
+        )
+
     def test_invalid_url_raises_before_any_download(self):
         self.mocks["extract_video_id"].return_value = None
         with self.assertRaises(self.pipeline.PipelineError):
