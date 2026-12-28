@@ -167,6 +167,23 @@ def _find_cached_youtube_source(video_id: str, expected_duration: float) -> Path
         return None
 
 
+def _copy_cached_youtube_source(cached_path: Path, workspace: Path, video_id: str) -> Path:
+    """Copy a shared cache entry into this job's private workspace.
+
+    Cache pruning is global and can run concurrently for another video. Jobs
+    must never read/render directly from a cache file that another job may evict.
+    """
+    source = Path(cached_path)
+    destination = Path(workspace) / "source" / f"source_{video_id}.mp4"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    expected_size = source.stat().st_size
+    shutil.copy2(source, destination)
+    if not destination.is_file() or destination.stat().st_size != expected_size:
+        destination.unlink(missing_ok=True)
+        raise OSError("Cached YouTube source copy was incomplete.")
+    return destination
+
+
 def _persist_youtube_source(
     source_path: Path,
     video_id: str,
@@ -791,19 +808,45 @@ def prepare_youtube(
         on_progress(22, "YouTube transcript ready" if has_youtube_transcript else "No usable YouTube transcript")
 
         source_id = video_id
-        actual_video_path = _find_cached_youtube_source(video_id, duration)
-        if actual_video_path is None:
+        cached_source_path = _find_cached_youtube_source(video_id, duration)
+        if cached_source_path is None:
             video_path = workspace / "source" / f"source_{video_id}.mp4"
             on_progress(28, "Downloading and normalizing source video…")
             downloaded_video_path = Path(download_video(url, video_path))
-            actual_video_path = _persist_youtube_source(
+            # Keep this job on its own downloaded workspace file. The shared
+            # cache copy is only an optimization for future jobs.
+            _persist_youtube_source(
                 downloaded_video_path,
                 video_id,
                 job_id,
                 duration,
             )
+            actual_video_path = downloaded_video_path
         else:
             on_progress(28, "Reusing the validated local YouTube source cache…")
+            try:
+                actual_video_path = _copy_cached_youtube_source(
+                    cached_source_path, workspace, video_id,
+                )
+            except OSError as cache_copy_exc:
+                # Cache eviction/copy failures must not leave this job holding
+                # a shared path. Fall back to a fresh private download.
+                log_event(
+                    "youtube_source_cache_copy_failed",
+                    video_id=video_id,
+                    error=str(cache_copy_exc)[:300],
+                )
+                video_path = workspace / "source" / f"source_{video_id}.mp4"
+                video_path.unlink(missing_ok=True)
+                on_progress(28, "Cached source could not be copied; downloading a fresh private source…")
+                downloaded_video_path = Path(download_video(url, video_path))
+                _persist_youtube_source(
+                    downloaded_video_path,
+                    video_id,
+                    job_id,
+                    duration,
+                )
+                actual_video_path = downloaded_video_path
         source_meta = validate_media_file(actual_video_path, require_audio=False)
         has_audio = bool(source_meta.get("has_audio", False))
         on_progress(38, "Video downloaded and validated")
