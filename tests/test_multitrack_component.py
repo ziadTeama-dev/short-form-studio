@@ -4,6 +4,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from modules.timeline_component import accept_component_ranges
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -63,7 +65,7 @@ def test_component_frontend_is_local_and_javascript_parses():
 def test_browser_timeline_logic_trims_without_overlap_and_reorders():
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("Node.js is required for the browser timeline JavaScript checks.")
     logic_path = PROJECT_ROOT / "components" / "multitrack_timeline" / "timeline_logic.js"
     script = r'''
 const assert = require("node:assert/strict");
@@ -84,7 +86,7 @@ assert.equal(logic.equalRanges(original,logic.copyRanges(original)), true);
 def test_component_drag_smoke_emits_streamlit_values():
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("Node.js is required for the browser timeline JavaScript checks.")
     harness = PROJECT_ROOT / "tests" / "fixtures" / "multitrack_component_harness.cjs"
     component_dir = PROJECT_ROOT / "components" / "multitrack_timeline"
     result = subprocess.run(
@@ -98,7 +100,7 @@ def test_component_drag_smoke_emits_streamlit_values():
 def test_preview_time_mapping_handles_reordered_source_ranges():
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("Node.js is required for the browser timeline JavaScript checks.")
     logic_path = PROJECT_ROOT / "components" / "multitrack_timeline" / "timeline_logic.js"
     script = r'''
 const assert = require("node:assert/strict");
