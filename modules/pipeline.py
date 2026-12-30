@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1030,7 +1031,7 @@ def render_prepared(
     for index, segment in enumerate(source_segments, start=1):
         start = float(getattr(segment, "start_time", -1))
         end = float(getattr(segment, "end_time", -1))
-        if start < 0 or end > prepared.duration or end <= start:
+        if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end > prepared.duration or end <= start:
             prepared._consumed = False
             raise PipelineError(f"Candidate #{index} has invalid boundaries ({start:.2f}–{end:.2f}s).")
         if end - start < MIN_CLIP_DURATION or end - start > MAX_CLIP_DURATION:
