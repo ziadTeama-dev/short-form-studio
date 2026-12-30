@@ -1,6 +1,6 @@
 from pathlib import Path
 
-import numpy as np
+import pytest
 
 from modules.video_processor import _detect_faces, _subject_candidates, _piecewise_center_expression
 
@@ -8,7 +8,7 @@ from modules.video_processor import _detect_faces, _subject_candidates, _piecewi
 def test_face_detector_has_profile_or_upscale_fallback_on_sample_frame():
     sample = Path("/mnt/data/0903.mp4")
     if not sample.exists():
-        return
+        pytest.skip(f"Optional real-video fixture is not available: {sample}")
     import subprocess
     out = Path("/mnt/data/work_v22/testframes/test_engine.jpg")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +28,7 @@ def test_piecewise_expression_has_no_cross_cut_drift_tokens():
 def test_editorial_focus_track_returns_bounded_focus_on_real_video():
     sample = Path("/mnt/data/0903.mp4")
     if not sample.exists():
-        return
+        pytest.skip(f"Optional real-video fixture is not available: {sample}")
     from modules.video_processor import estimate_editorial_focus_track
     track, fallback, shot_count = estimate_editorial_focus_track(sample, 0, 15, [0.867, 4.033, 5.033, 6.1, 8.233, 9.933, 12.067, 14.333], "auto", samples=16)
     assert track
