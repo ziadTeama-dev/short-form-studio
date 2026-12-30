@@ -214,19 +214,25 @@ def _download_video_once(url: str, output_path: str | Path, progress_hook: Calla
         candidates = [output, output.with_suffix(".mp4")]
         candidates.extend(sorted(output.parent.glob(output.stem + "*")))
         actual: Path | None = None
+        actual_metadata: dict[str, Any] | None = None
         for candidate in candidates:
             if candidate.exists() and candidate.is_file():
                 try:
-                    validate_media_file(candidate)
+                    actual_metadata = validate_media_file(candidate)
                     actual = candidate
                     break
                 except RuntimeError:
                     continue
-        if actual is None:
+        if actual is None or actual_metadata is None:
             raise RuntimeError("yt-dlp finished, but no downloaded file passed FFmpeg validation.")
 
         normalized = ensure_h264_mp4(actual)
-        validate_media_file(normalized, require_audio=True)
+        # Preserve the source's audio contract: an audio-less video is valid,
+        # but a source that had audio must not silently lose its audio stream.
+        validate_media_file(
+            normalized,
+            require_audio=bool(actual_metadata.get("has_audio", False)),
+        )
         return normalized
     except Exception as exc:
         raise RuntimeError(f"Failed to download video: {exc}") from exc
