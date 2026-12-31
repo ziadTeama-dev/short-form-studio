@@ -199,6 +199,13 @@ class FinalAnalysis(BaseModel):
         min_length=2, max_length=400,
     )
 
+    @field_validator("decision_reason", mode="before")
+    @classmethod
+    def limit_decision_reason(cls, value: Any) -> str:
+        """Keep an overlong source-level explanation from discarding valid critique output."""
+        text = str(value or "").strip()
+        return text if len(text) <= 400 else text[:397].rstrip() + "..."
+
 
 class AgenticCandidateEvidence(BaseModel):
     candidate_id: int = Field(ge=1)

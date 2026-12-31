@@ -393,3 +393,38 @@ def test_background_create_timeout_does_not_duplicate_or_switch_models(monkeypat
     # A client-side timeout provides no interaction ID to checkpoint. Do not
     # silently create an additional paid background job on another model.
     assert client.interactions.created_models == ["gemini-primary"]
+
+def test_background_final_critique_truncates_overlong_decision_reason(monkeypatch):
+    from modules.gemini_analyzer import FinalAnalysis
+
+    long_reason = "Selected 4 distinct, narratively complete moments. " + ("Additional context. " * 30)
+    output_text = (
+        '{"segments": [], "source_decision": "KEEP", "decision_reason": "'
+        + long_reason
+        + '"}'
+    )
+
+    class Interactions:
+        def create(self, **kwargs):
+            return FakeInteraction(ident="long-reason-job", status="in_progress", output_text=None)
+
+        def get(self, id):
+            assert id == "long-reason-job"
+            return FakeInteraction(status="completed", output_text=output_text)
+
+    class Client:
+        def __init__(self):
+            self.interactions = Interactions()
+
+    result = ga._background_json(
+        Client(),
+        "gemini-3.8-flash",
+        [{"type": "text", "text": "final critique"}],
+        FinalAnalysis,
+        operation="Gemini final critique",
+    )
+
+    assert isinstance(result, FinalAnalysis)
+    assert len(result.decision_reason) == 400
+    assert result.decision_reason.endswith("...")
+
